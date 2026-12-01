@@ -82,7 +82,21 @@ export function zipFileName(dirSegments: readonly string[], selected: readonly s
   return `${stem}-${zipStamp(now)}.zip`;
 }
 
-export async function planZip(dataRoot: string, dir: string, names: readonly string[] | null, now: Date = new Date()): Promise<ZipPlan> {
+/** Avance del inventario (lo que se lleva contado): para mostrarlo mientras se recorren carpetas. */
+export interface ZipScanProgress {
+  files: number;
+  dirs: number;
+  bytes: number;
+}
+
+export interface PlanZipOptions {
+  /** Corta el recorrido (la persona canceló la descarga). */
+  readonly signal?: AbortSignal;
+  /** Recibe el mismo objeto, actualizado tras cada elemento. */
+  readonly progress?: ZipScanProgress;
+}
+
+export async function planZip(dataRoot: string, dir: string, names: readonly string[] | null, now: Date = new Date(), options: PlanZipOptions = {}): Promise<ZipPlan> {
   const dirSegments = parseClientPath(dir);
   const base = await resolveInside(dataRoot, dirSegments, 'dir');
   const selected = names ?? null;
@@ -104,16 +118,26 @@ export async function planZip(dataRoot: string, dir: string, names: readonly str
   }
 
   const entries: ZipEntry[] = [];
+  const progress = options.progress;
   for (const root of roots) {
     for await (const item of walkTree(root.abs)) {
+      options.signal?.throwIfAborted();
       if (entries.length >= MAX_ZIP_ENTRIES) {
         throw new AppError('PAYLOAD_TOO_LARGE', `Demasiados elementos para un ZIP (máximo ${MAX_ZIP_ENTRIES})`);
       }
       const rel = root.prefix === '' ? item.rel : item.rel === '' ? root.prefix : `${root.prefix}/${item.rel}`;
       if (rel === '') continue; // la carpeta base no se incluye como entrada
       if (Buffer.byteLength(rel, 'utf8') > 60_000) throw new AppError('PAYLOAD_TOO_LARGE', 'Hay rutas demasiado largas para un ZIP');
-      if (item.stats.isDirectory()) entries.push({ abs: null, name: `${rel}/`, size: 0, mtime: item.stats.mtime });
-      else if (item.stats.isFile()) entries.push({ abs: item.abs, name: rel, size: item.stats.size, mtime: item.stats.mtime });
+      if (item.stats.isDirectory()) {
+        entries.push({ abs: null, name: `${rel}/`, size: 0, mtime: item.stats.mtime });
+        if (progress !== undefined) progress.dirs += 1;
+      } else if (item.stats.isFile()) {
+        entries.push({ abs: item.abs, name: rel, size: item.stats.size, mtime: item.stats.mtime });
+        if (progress !== undefined) {
+          progress.files += 1;
+          progress.bytes += item.stats.size;
+        }
+      }
     }
   }
 

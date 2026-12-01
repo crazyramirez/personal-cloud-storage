@@ -101,6 +101,15 @@ describe('ZIP en streaming', () => {
     assert.equal((await planZip(h.dataRoot, '/', ['Viaje'], NOW)).fileName, 'Viaje-20261114-130326.zip');
   });
 
+  it('cuenta lo inventariado mientras recorre y se puede cancelar', async () => {
+    const progress = { files: 0, dirs: 0, bytes: 0 };
+    await planZip(h.dataRoot, '/Viaje', null, NOW, { progress });
+    assert.deepEqual(progress, { files: 3, dirs: 2, bytes: big.length + 4 });
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(planZip(h.dataRoot, '/Viaje', null, NOW, { signal: controller.signal }), { name: 'AbortError' });
+  });
+
   it('rechaza rutas fuera de la carpeta y elementos inexistentes', async () => {
     for (const names of [['../x'], ['Viaje/notas.txt'], ['no-existe']]) {
       await assert.rejects(planZip(h.dataRoot, '/', names), (error: unknown) => error instanceof AppError);

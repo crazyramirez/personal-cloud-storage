@@ -4,7 +4,7 @@ import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
-import type { ApiErrorBody, BatchResponse, PasskeyLoginOptions, PasskeyRegisterOptions, TrashListResponse } from '@pcloud/contracts';
+import type { ApiErrorBody, BatchResponse, PasskeyLoginOptions, PasskeyRegisterOptions, TrashListResponse, ZipJobStatus } from '@pcloud/contracts';
 import { hashPassword } from '../../src/auth/passwords.ts';
 import { createUser } from '../../src/auth/sessions.ts';
 import { buildApp } from '../../src/http/app.ts';
@@ -281,6 +281,38 @@ describe('API del explorador, papelera, cuenta y passkeys', () => {
     assert.equal(response.headers['content-type'], 'application/zip');
     assert.equal(Number(response.headers['content-length']), response.rawPayload.length);
     assert.match(String(response.headers['content-disposition']), /files-\d{8}-\d{6}\.zip/);
+  });
+
+  it('ZIP en dos fases: se prepara con progreso, se descarga una vez y queda terminada', async () => {
+    const created = await call('POST', '/fs/zip/jobs', { dir: '/', names: ['Fotos'] });
+    assert.equal(created.statusCode, 201);
+    const job = created.json() as ZipJobStatus;
+    assert.equal(job.state, 'scanning');
+    assert.match(job.fileName, /^Fotos-\d{8}-\d{6}\.zip$/);
+    let status = job;
+    for (let i = 0; i < 100 && status.state === 'scanning'; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      status = (await call('GET', `/fs/zip/jobs/${job.id}`)).json() as ZipJobStatus;
+    }
+    assert.equal(status.state, 'ready');
+    assert.ok(status.files >= 1 && status.length > 0);
+    const file = await call('GET', `/fs/zip/jobs/${job.id}/file`);
+    assert.equal(file.statusCode, 200);
+    assert.equal(Number(file.headers['content-length']), file.rawPayload.length);
+    assert.equal(file.rawPayload.length, status.length);
+    const after = (await call('GET', `/fs/zip/jobs/${job.id}`)).json() as ZipJobStatus;
+    assert.equal(after.state, 'done');
+    assert.equal(after.sent, status.length);
+    assert.equal(code(await call('GET', `/fs/zip/jobs/${job.id}/file`)), 'CONFLICT', 'solo se descarga una vez');
+  });
+
+  it('ZIP en dos fases: cancelar, carpeta inexistente y descargas ajenas', async () => {
+    const job = (await call('POST', '/fs/zip/jobs', { dir: '/' })).json() as ZipJobStatus;
+    assert.equal((await call('DELETE', `/fs/zip/jobs/${job.id}`)).statusCode, 204);
+    assert.equal(((await call('GET', `/fs/zip/jobs/${job.id}`)).json() as ZipJobStatus).state, 'cancelled');
+    assert.equal(code(await call('GET', `/fs/zip/jobs/${job.id}/file`)), 'CONFLICT');
+    assert.equal(code(await call('POST', '/fs/zip/jobs', { dir: '/no-existe' })), 'NOT_FOUND');
+    assert.equal(code(await call('GET', '/fs/zip/jobs/00000000-0000-4000-8000-000000000000')), 'NOT_FOUND');
   });
 
   it('actividad: el propietario ve todo; filtro por prefijo y paginación', async () => {

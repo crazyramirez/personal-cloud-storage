@@ -113,7 +113,7 @@ export async function* walkTree(root: string, rootStats?: Stats): AsyncGenerator
 }
 
 /** Traduce un error de una operación de un elemento a su resultado. `fatal`: no seguir con el lote. */
-function failureOf(error: unknown): { code: string; message: string; fatal: boolean } {
+export function failureOf(error: unknown): { code: string; message: string; fatal: boolean } {
   if (error instanceof StorageUnavailableError) return { code: 'STORAGE_UNAVAILABLE', message: error.message, fatal: true };
   if (error instanceof AppError) return { code: error.code, message: error.message, fatal: error.code === 'STORAGE_UNAVAILABLE' };
   const errno = errnoOf(error);

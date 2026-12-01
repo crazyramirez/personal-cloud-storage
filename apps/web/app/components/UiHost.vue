@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /** Anfitrión único de avisos, diálogos y menú contextual (va en los layouts). */
 const { toasts } = useToasts();
+const { downloads } = useZipDownloads();
 
 // Altura de los avisos visibles → --toast-lift: lo que suben el botón flotante y la barra de
 // selección en el móvil para que un aviso nunca los tape (como un «snackbar» de Android).
@@ -44,6 +45,7 @@ watch(() => route.fullPath, () => {
   <ShareDialog v-else-if="dialog?.kind === 'share'" :options="dialog.options" @done="settle" />
 
   <div ref="stack" class="toasts" aria-live="polite" aria-atomic="false">
+    <ZipDownloadCard v-for="item in downloads" :key="`zip-${item.key}`" :item="item" />
     <div v-for="item in toasts" :key="item.id" class="toast" :class="`t-${item.tone}`" role="status">
       <span v-if="item.busy" class="spinner" aria-hidden="true" />
       <AppIcon v-else :name="item.tone === 'ok' ? 'check' : item.tone === 'info' ? 'info' : 'alert'" :size="18" />

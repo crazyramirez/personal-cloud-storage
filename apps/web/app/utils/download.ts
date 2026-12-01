@@ -174,3 +174,16 @@ export function startDownload(url: string, name = ''): void {
   }
   linkDownload(url);
 }
+
+/**
+ * ¿Un archivo de `size` bytes se entregará por la hoja de compartir del sistema (app instalada en
+ * el móvil) en vez de como descarga del navegador?
+ */
+export function sharesDownload(size: number): boolean {
+  return size <= SHARE_MAX_BYTES && canShareFiles();
+}
+
+/** Descarga directa del navegador (sin hoja de compartir). */
+export function browserDownload(url: string): void {
+  linkDownload(url);
+}

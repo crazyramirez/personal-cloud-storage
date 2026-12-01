@@ -21,6 +21,13 @@ const es = {
   saveShare: 'Guardar…',
   downloadFailed: 'No se pudo descargar',
   downloadDefaultName: 'archivo',
+  zipPreparing: 'Preparando el ZIP…',
+  zipStarting: 'Iniciando la descarga…',
+  zipProgress: '{pct} % · {done} de {total}',
+  zipDone: 'Descargado · {size}',
+  zipCancelled: 'Descarga cancelada',
+  zipFailed: 'No se pudo crear el ZIP',
+  zipCancel: 'Cancelar descarga',
 } satisfies MessageTable;
 
 export default {
@@ -46,5 +53,12 @@ export default {
     saveShare: 'Save…',
     downloadFailed: 'Couldn’t download',
     downloadDefaultName: 'file',
+    zipPreparing: 'Preparing the ZIP…',
+    zipStarting: 'Starting download…',
+    zipProgress: '{pct}% · {done} of {total}',
+    zipDone: 'Downloaded · {size}',
+    zipCancelled: 'Download cancelled',
+    zipFailed: 'Couldn’t create the ZIP',
+    zipCancel: 'Cancel download',
   } satisfies Record<keyof typeof es, Message>,
 };

@@ -12,6 +12,9 @@ import {
   TrashIdsRequest,
   TrashItemsRequest,
   ZipQuery,
+  ZipJobParams,
+  ZipJobRequest,
+  type ZipJobStatus,
   FsSearchQuery,
   type FsSearchResponse,
   RecentQuery,
@@ -32,12 +35,15 @@ import { measureEach, measureSize } from '../storage/size.ts';
 import { measureDiskSpeed } from '../storage/speedtest.ts';
 import { formatClientPath, parseClientPath, resolveInside } from '../storage/paths.ts';
 import { planZip, streamZip } from '../storage/zip.ts';
+import { ZipJobs } from '../storage/zip-jobs.ts';
 import { contentDisposition, type RouteContext } from './context.ts';
 
 const API = '/api/v1';
 
 export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { db, guardian, operations, clock } = ctx;
+  const zipJobs = new ZipJobs();
+  app.addHook('onClose', async () => zipJobs.close());
 
   /** Rechaza tocar una carpeta del sistema (la de la carpeta de red: borrarla se llevaría las copias). */
   const guardSystemFolders = async (paths: readonly string[]): Promise<void> => {
@@ -176,6 +182,49 @@ export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): voi
     audit(db, { userId: session.userId, action: 'fs.zip', path: query.dir, result: 'ok', ip: request.ip, detail: `${plan.entries.length} elementos` }, clock());
     const stream = Readable.from(streamZip(plan));
     stream.on('error', (error) => request.log.warn({ err: error }, 'descarga ZIP interrumpida'));
+    return reply
+      .header('content-type', 'application/zip')
+      .header('content-length', plan.length)
+      .header('content-disposition', contentDisposition(plan.fileName))
+      .header('content-security-policy', "sandbox; default-src 'none'")
+      .header('cache-control', 'no-store')
+      .send(stream);
+  });
+
+  // Descarga ZIP en dos fases, con progreso a la vista (preparar → descargar).
+  app.post(`${API}/fs/zip/jobs`, { schema: { body: ZipJobRequest }, bodyLimit: 1024 * 1024 }, async (request, reply): Promise<ZipJobStatus> => {
+    const session = ctx.user(request);
+    const body = request.body as ZipJobRequest;
+    const lease = await guardian.assertReadableVolume();
+    const status = await zipJobs.create(session.userId, lease.dataRoot, body.dir, body.names ?? null, clock());
+    reply.code(201);
+    return status;
+  });
+
+  app.get(`${API}/fs/zip/jobs/:id`, { schema: { params: ZipJobParams } }, async (request): Promise<ZipJobStatus> => {
+    const session = ctx.user(request);
+    return zipJobs.view(zipJobs.get(session.userId, (request.params as ZipJobParams).id));
+  });
+
+  app.delete(`${API}/fs/zip/jobs/:id`, { schema: { params: ZipJobParams } }, async (request, reply) => {
+    const session = ctx.user(request);
+    zipJobs.cancel(zipJobs.get(session.userId, (request.params as ZipJobParams).id));
+    return reply.code(204).send();
+  });
+
+  app.get(`${API}/fs/zip/jobs/:id/file`, { schema: { params: ZipJobParams } }, async (request, reply) => {
+    const session = ctx.user(request);
+    const job = zipJobs.get(session.userId, (request.params as ZipJobParams).id);
+    await guardian.assertReadableVolume();
+    const { plan, stream, finish } = zipJobs.send(job);
+    audit(db, { userId: session.userId, action: 'fs.zip', path: job.dir, result: 'ok', ip: request.ip, detail: `${plan.entries.length} elementos` }, clock());
+    stream.on('error', (error) => {
+      request.log.warn({ err: error }, 'descarga ZIP interrumpida');
+      finish(false, error);
+    });
+    // Completa: «finish» llega antes que «close». Solo «close»: el navegador la cortó.
+    reply.raw.once('finish', () => finish(true));
+    reply.raw.once('close', () => finish(false));
     return reply
       .header('content-type', 'application/zip')
       .header('content-length', plan.length)

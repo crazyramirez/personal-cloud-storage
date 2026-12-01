@@ -236,6 +236,48 @@ export const ZipQuery = Type.Object(
 );
 export type ZipQuery = Static<typeof ZipQuery>;
 
+/**
+ * Descarga ZIP en dos fases: se prepara (inventario, con progreso visible) y luego se descarga.
+ * `names` ausente: la carpeta completa; si no, elementos de esa carpeta.
+ */
+export const MAX_ZIP_NAMES = 20_000;
+export const ZipJobRequest = Type.Object(
+  { dir: ClientPath, names: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1024 }), { minItems: 1, maxItems: MAX_ZIP_NAMES })) },
+  { additionalProperties: false },
+);
+export type ZipJobRequest = Static<typeof ZipJobRequest>;
+
+export const ZipJobParams = Type.Object({ id: Type.String({ pattern: '^[0-9a-f-]{36}$' }) });
+export type ZipJobParams = Static<typeof ZipJobParams>;
+
+/**
+ * Estado de una descarga ZIP:
+ * - `scanning`: recorriendo carpetas (`files`, `dirs` y `bytes` crecen mientras tanto).
+ * - `ready`: inventario listo; `length` es el tamaño exacto del ZIP. También tras una descarga
+ *   que el navegador cortó a medias (se puede volver a pedir).
+ * - `sending`: descargándose; `sent` son los bytes ya entregados.
+ * - `done`, `failed` (con `error`) o `cancelled` (la persona la canceló desde la web).
+ */
+export const ZipJobStatus = Type.Object({
+  id: Type.String(),
+  state: Type.Union([
+    Type.Literal('scanning'),
+    Type.Literal('ready'),
+    Type.Literal('sending'),
+    Type.Literal('done'),
+    Type.Literal('failed'),
+    Type.Literal('cancelled'),
+  ]),
+  fileName: Type.String(),
+  files: Type.Integer(),
+  dirs: Type.Integer(),
+  bytes: Type.Number(),
+  length: Type.Number(),
+  sent: Type.Number(),
+  error: Type.Union([Type.Null(), Type.Object({ code: Type.String(), message: Type.String() })]),
+});
+export type ZipJobStatus = Static<typeof ZipJobStatus>;
+
 // ── Papelera ────────────────────────────────────────────────────────────────────────────────
 
 const TrashId = Type.String({ pattern: '^[0-9]{13}-[0-9a-f]{8}$' });

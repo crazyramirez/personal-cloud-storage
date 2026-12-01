@@ -210,7 +210,7 @@ function menu(item: FsSearchResult): MenuItem[] {
       label: item.type === 'dir' ? t('explorer.downloadAsZip') : t('explorer.download'),
       icon: item.type === 'dir' ? 'archive' : 'download',
       separator: true,
-      run: () => startDownload(item.type === 'dir' ? zipUrl(item.dir, [item.name]) : downloadUrl(item.path), item.type === 'dir' ? zipName(item.name) : item.name),
+      run: () => (item.type === 'dir' ? startZipDownload(item.dir, [item.name], zipName(item.name)) : startDownload(downloadUrl(item.path), item.name)),
     },
     { label: t('explorer.copyLink'), icon: 'link', run: () => void copyLink(item) },
     { label: fav ? t('favorites.remove') : t('favorites.add'), icon: fav ? 'star-off' : 'star', run: () => void favorites.toggle([{ path: item.path, type: item.type }]) },

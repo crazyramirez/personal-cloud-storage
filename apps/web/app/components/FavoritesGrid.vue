@@ -422,7 +422,7 @@ function menu(entry: FavoriteEntry): MenuItem[] {
       icon: entry.type === 'dir' ? 'archive' : 'download',
       separator: true,
       disabled: entry.exists !== true,
-      run: () => startDownload(entry.type === 'dir' ? zipUrl(entry.dir, [entry.name]) : downloadUrl(entry.path), entry.type === 'dir' ? zipName(entry.name) : entry.name),
+      run: () => (entry.type === 'dir' ? startZipDownload(entry.dir, [entry.name], zipName(entry.name)) : startDownload(downloadUrl(entry.path), entry.name)),
     },
     { label: t('explorer.copyLink'), icon: 'link', run: () => void copyLink(entry) },
     ...(isOwner.value

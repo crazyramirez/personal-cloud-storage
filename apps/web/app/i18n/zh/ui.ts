@@ -22,4 +22,11 @@ export default {
   saveShare: '保存…',
   downloadFailed: '无法下载',
   downloadDefaultName: 'file',
+  zipPreparing: '正在准备 ZIP…',
+  zipStarting: '正在开始下载…',
+  zipProgress: '{pct}% · {done} / {total}',
+  zipDone: '已下载 · {size}',
+  zipCancelled: '下载已取消',
+  zipFailed: '无法创建 ZIP',
+  zipCancel: '取消下载',
 } satisfies Translation<typeof source>;

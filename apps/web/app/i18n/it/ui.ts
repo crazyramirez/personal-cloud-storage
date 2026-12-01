@@ -22,4 +22,11 @@ export default {
   saveShare: 'Salva…',
   downloadFailed: 'Impossibile scaricare',
   downloadDefaultName: 'file',
+  zipPreparing: 'Preparazione dello ZIP…',
+  zipStarting: 'Avvio del download…',
+  zipProgress: '{pct}% · {done} di {total}',
+  zipDone: 'Scaricato · {size}',
+  zipCancelled: 'Download annullato',
+  zipFailed: 'Impossibile creare lo ZIP',
+  zipCancel: 'Annulla download',
 } satisfies Translation<typeof source>;

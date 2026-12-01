@@ -125,13 +125,6 @@ export function inlineUrl(clientPath: string): string {
   return `${downloadUrl(clientPath)}&inline=1`;
 }
 
-/** ZIP de una carpeta completa (`names` vacío) o de elementos de esa carpeta. */
-export function zipUrl(dir: string, names: readonly string[] = []): string {
-  const query = new URLSearchParams({ dir });
-  if (names.length > 0) query.set('names', names.join('/'));
-  return `${BASE}/fs/zip?${query.toString()}`;
-}
-
 export function thumbUrl(clientPath: string, size = 320, version = ''): string {
   return `${BASE}/preview/thumb?path=${encodeURIComponent(clientPath)}&size=${size}${version === '' ? '' : `&v=${encodeURIComponent(version)}`}`;
 }
