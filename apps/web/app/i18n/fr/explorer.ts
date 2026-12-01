@@ -103,6 +103,7 @@ export default {
   iconsSmall: 'Petites icônes',
   iconsMedium: 'Icônes moyennes',
   iconsLarge: 'Grandes icônes',
+  viewIcons: 'Icônes',
   downloadThisFolder: 'Télécharger ce dossier (ZIP)',
   copyFolderLink: 'Copier le lien de ce dossier',
   pasteHere: 'Coller ici ({n})',

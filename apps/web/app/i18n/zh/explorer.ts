@@ -103,6 +103,7 @@ export default {
   iconsSmall: '小图标',
   iconsMedium: '中等图标',
   iconsLarge: '大图标',
+  viewIcons: '图标',
   downloadThisFolder: '下载此文件夹 (ZIP)',
   copyFolderLink: '复制此文件夹的链接',
   pasteHere: '粘贴到这里 ({n})',

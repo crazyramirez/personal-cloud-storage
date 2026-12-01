@@ -103,6 +103,7 @@ export default {
   iconsSmall: '小アイコン',
   iconsMedium: '中アイコン',
   iconsLarge: '大アイコン',
+  viewIcons: 'アイコン',
   downloadThisFolder: 'このフォルダをダウンロード（ZIP）',
   copyFolderLink: 'このフォルダのリンクをコピー',
   pasteHere: 'ここにペースト（{n}）',

@@ -64,8 +64,8 @@ const view = ref<'list' | 'grid'>('list');
 const gridSize = ref<'sm' | 'md' | 'lg'>('md');
 const THUMB_PX = { sm: 160, md: 320, lg: 640 } as const;
 /**
- * En el móvil no hay iconos pequeños (solo lista, medianos y grandes): con la preferencia «pequeños»
- * guardada se ven medianos, sin perderla para el ordenador.
+ * En el móvil hay solo dos vistas: lista e iconos (medianos). El tamaño guardado para el ordenador
+ * (pequeños o grandes) no se pierde: en el móvil simplemente se ven medianos.
  */
 const mobileQuery = typeof window === 'undefined' ? null : window.matchMedia('(max-width: 720px)');
 const mobile = ref(mobileQuery?.matches ?? false);
@@ -74,7 +74,7 @@ const onMobileChange = (): void => {
 };
 onMounted(() => mobileQuery?.addEventListener('change', onMobileChange));
 onBeforeUnmount(() => mobileQuery?.removeEventListener('change', onMobileChange));
-const shownSize = computed<'sm' | 'md' | 'lg'>(() => (mobile.value && gridSize.value === 'sm' ? 'md' : gridSize.value));
+const shownSize = computed<'sm' | 'md' | 'lg'>(() => (mobile.value ? 'md' : gridSize.value));
 const sortKey = ref<'name' | 'date' | 'size' | 'type'>('name');
 const sortDesc = ref(false);
 const dragging = ref(false);
@@ -733,11 +733,11 @@ function download(list: FsEntry[]): void {
   if (list.length === 0) return;
   const first = list[0] as FsEntry;
   if (list.length === 1 && first.type === 'file') startDownload(downloadUrl(pathOf(first.name)), first.name);
-  else startDownload(zipUrl(clientPath.value, list.map((entry) => entry.name)), zipName(list.length === 1 ? first.name : 'files'));
+  else startZipDownload(clientPath.value, list.map((entry) => entry.name), zipName(list.length === 1 ? first.name : 'files'));
 }
 
 function downloadFolder(): void {
-  startDownload(zipUrl(clientPath.value), zipName(segments.value.length === 0 ? 'files' : folderName.value));
+  startZipDownload(clientPath.value, [], zipName(segments.value.length === 0 ? 'files' : folderName.value));
 }
 
 async function newFolder(): Promise<void> {
@@ -1263,9 +1263,13 @@ function backgroundMenu(): MenuItem[] {
     { label: t('explorer.sortBySize'), checked: sortKey.value === 'size', run: () => setSort('size') },
     { label: t('explorer.sortByType'), checked: sortKey.value === 'type', run: () => setSort('type') },
     { label: t('explorer.viewList'), icon: 'list', checked: view.value === 'list', separator: true, run: () => (view.value = 'list') },
-    ...(mobile.value ? [] : [{ label: t('explorer.iconsSmall'), icon: 'grid-sm' as const, checked: view.value === 'grid' && shownSize.value === 'sm', run: () => setGrid('sm') }]),
-    { label: t('explorer.iconsMedium'), icon: 'grid', checked: view.value === 'grid' && shownSize.value === 'md', run: () => setGrid('md') },
-    { label: t('explorer.iconsLarge'), icon: 'grid-lg', checked: view.value === 'grid' && shownSize.value === 'lg', run: () => setGrid('lg') },
+    ...(mobile.value
+      ? [{ label: t('explorer.viewIcons'), icon: 'grid' as const, checked: view.value === 'grid', run: () => (view.value = 'grid') }]
+      : [
+          { label: t('explorer.iconsSmall'), icon: 'grid-sm' as const, checked: view.value === 'grid' && gridSize.value === 'sm', run: () => setGrid('sm') },
+          { label: t('explorer.iconsMedium'), icon: 'grid' as const, checked: view.value === 'grid' && gridSize.value === 'md', run: () => setGrid('md') },
+          { label: t('explorer.iconsLarge'), icon: 'grid-lg' as const, checked: view.value === 'grid' && gridSize.value === 'lg', run: () => setGrid('lg') },
+        ]),
     { label: t('explorer.downloadThisFolder'), icon: 'archive', separator: true, disabled: entries.value.length === 0, run: downloadFolder },
     { label: t('explorer.copyFolderLink'), icon: 'link', run: () => void copyLink(null) },
   ];
@@ -1278,7 +1282,7 @@ function crumbMenu(path: string, link: string): MenuItem[] {
     { label: t('explorer.open'), icon: 'folder', run: () => void navigateTo(link) },
     { label: t('explorer.openInNewTab'), icon: 'external', run: () => window.open(link, '_blank', 'noopener') },
     ...(clip !== null ? [{ label: t('explorer.pasteHere', { n: clip.paths.length }), icon: 'paste' as const, disabled: !canWrite.value, hint: noWrite(), run: () => void paste(path) }] : []),
-    { label: t('explorer.downloadAsZip'), icon: 'archive', run: () => startDownload(zipUrl(path), zipName(path.split('/').filter(Boolean).at(-1) ?? 'files')) },
+    { label: t('explorer.downloadAsZip'), icon: 'archive', run: () => startZipDownload(path, [], zipName(path.split('/').filter(Boolean).at(-1) ?? 'files')) },
     ...(path !== '/' ? [{ label: fav ? t('favorites.remove') : t('favorites.add'), icon: (fav ? 'star-off' : 'star') as IconName, run: () => void favorites.toggle([{ path, type: 'dir' }]) }] : []),
   ];
 }
@@ -1610,9 +1614,12 @@ function ghostMenu(item: Transfer): MenuItem[] {
         </div>
         <div class="views">
           <button type="button" :aria-pressed="view === 'list'" :aria-label="t('explorer.viewList')" :title="t('explorer.viewList')" :class="{ on: view === 'list' }" @click="view = 'list'"><AppIcon name="list" /></button>
-          <button v-if="!mobile" type="button" :aria-pressed="view === 'grid' && gridSize === 'sm'" :aria-label="t('explorer.iconsSmall')" :title="t('explorer.iconsSmall')" :class="{ on: view === 'grid' && gridSize === 'sm' }" @click="setGrid('sm')"><AppIcon name="grid-sm" /></button>
-          <button type="button" :aria-pressed="view === 'grid' && shownSize === 'md'" :aria-label="t('explorer.iconsMedium')" :title="t('explorer.iconsMedium')" :class="{ on: view === 'grid' && shownSize === 'md' }" @click="setGrid('md')"><AppIcon name="grid" /></button>
-          <button type="button" :aria-pressed="view === 'grid' && shownSize === 'lg'" :aria-label="t('explorer.iconsLarge')" :title="t('explorer.iconsLarge')" :class="{ on: view === 'grid' && shownSize === 'lg' }" @click="setGrid('lg')"><AppIcon name="grid-lg" /></button>
+          <button v-if="mobile" type="button" :aria-pressed="view === 'grid'" :aria-label="t('explorer.viewIcons')" :title="t('explorer.viewIcons')" :class="{ on: view === 'grid' }" @click="view = 'grid'"><AppIcon name="grid" /></button>
+          <template v-else>
+            <button type="button" :aria-pressed="view === 'grid' && gridSize === 'sm'" :aria-label="t('explorer.iconsSmall')" :title="t('explorer.iconsSmall')" :class="{ on: view === 'grid' && gridSize === 'sm' }" @click="setGrid('sm')"><AppIcon name="grid-sm" /></button>
+            <button type="button" :aria-pressed="view === 'grid' && gridSize === 'md'" :aria-label="t('explorer.iconsMedium')" :title="t('explorer.iconsMedium')" :class="{ on: view === 'grid' && gridSize === 'md' }" @click="setGrid('md')"><AppIcon name="grid" /></button>
+            <button type="button" :aria-pressed="view === 'grid' && gridSize === 'lg'" :aria-label="t('explorer.iconsLarge')" :title="t('explorer.iconsLarge')" :class="{ on: view === 'grid' && gridSize === 'lg' }" @click="setGrid('lg')"><AppIcon name="grid-lg" /></button>
+          </template>
         </div>
         <button v-if="!detailsOpen" type="button" class="btn btn-icon details-toggle" :aria-label="t('explorer.showDetails')" :title="t('explorer.showDetailsPanel')" @click="detailsOpen = true"><AppIcon name="info" /></button>
         <button v-if="selectMode" type="button" class="btn btn-primary done" @click="stopSelecting">{{ t('explorer.done') }}</button>
@@ -1909,7 +1916,7 @@ function ghostMenu(item: Transfer): MenuItem[] {
           <p v-if="sizeKey === ''" class="muted">{{ t('explorer.selectionBytes', { size: formatBytes(selectedBytes), dirs: 0 }) }}</p>
           <p v-else-if="selectionSize !== null" class="muted" :title="selectionSize.partial ? t('explorer.sizePartialHint') : undefined">{{ t('explorer.selectionTotal', { size: selectionSize.text }) }} · {{ selectionContents }}</p>
           <p v-else class="muted">{{ measureFailed ? t('explorer.sizeUnknown') : t('explorer.sizeCalculating') }}</p>
-          <div class="d-actions">
+          <div class="d-actions stack">
             <button type="button" class="btn" @click="download(selected)"><AppIcon name="archive" />{{ t('explorer.downloadZip') }}</button>
             <button type="button" class="btn" :class="{ 'fav-on': allFav(selected) }" @click="toggleFav(selected)"><AppIcon :name="allFav(selected) ? 'star-filled' : 'star'" />{{ allFav(selected) ? t('favorites.remove') : t('favorites.add') }}</button>
             <button type="button" class="btn btn-danger" :disabled="!canWrite" @click="trash(selected)"><AppIcon name="trash" />{{ t('explorer.trash') }}</button>
@@ -2787,10 +2794,22 @@ h2 {
   font-size: 12px;
 }
 
+/*
+ * Acciones del panel (300 px): nunca más anchas que él, en cualquier idioma. Un elemento:
+ * «Abrir» ocupa la primera fila; debajo, «Descargar» y los botones de icono. Varios: en columna.
+ */
 .d-actions {
-  display: flex;
-  flex-wrap: nowrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 36px 36px;
   gap: 6px;
+}
+
+.d-actions .btn-primary {
+  grid-column: 1 / -1;
+}
+
+.d-actions.stack {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .d-actions .btn {
@@ -2802,13 +2821,15 @@ h2 {
 }
 
 .d-actions .btn:not(.btn-icon) {
-  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   justify-content: center;
 }
 
 .d-actions .btn-icon {
   width: 36px;
-  flex: none;
+  padding: 0;
 }
 
 /* Subidas en curso: translúcidas, con anillo de progreso, hasta que el archivo está guardado. */
