@@ -31,9 +31,11 @@ Plataformas soportadas: ver [Requisitos en el README](../README.md#requisitos). 
 | Montaje del HDD | `/etc/fstab`: `UUID=<UUID> /srv/pcloud exfat rw,nofail,noatime,nodev,nosuid,noexec,uid=<pcloud>,gid=<pcloud>,fmask=0177,dmask=0077,x-systemd.device-timeout=15s,iocharset=utf8,errors=remount-ro 0 0` | `pcloud-fstab-entry.sh` (deja copia `/etc/fstab.pcloud-<fecha>`) |
 | Volumen vinculado | `.pcloud/{staging,trash,versions,volume-id}` + `data/` en el HDD | `pcloud-onboard-volume.sh` |
 | Vaciado de caché del HDD | `/etc/udev/rules.d/70-pcloud-disk-write-cache.rules` (por número de serie) | `pcloud-disk-write-cache.sh` ([ADR-0009](adr/0009-durabilidad-cache-y-directorios.md)) |
+| Reposo del HDD (opcional) | `/etc/udev/rules.d/71-pcloud-disk-idle.rules` (por número de serie): APM 254 y se para tras 60 min sin uso, o nunca | `pcloud-disk-idle.sh` ([ADR-0035](adr/0035-menos-escrituras-en-la-tarjeta.md)) |
 | SSH | Solo clave; sin contraseña ni root; `/etc/ssh/sshd_config.d/10-pcloud.conf` | `pcloud-ssh-hardening.sh` |
 | Wi-Fi | Ahorro de energía desactivado (NetworkManager) | `pcloud-system-tuning.sh` |
-| Registro del sistema | Persistente en la tarjeta: máx. 500 MB (deja 1 GB libre) y 1 mes (`/etc/systemd/journald.conf.d/90-pcloud-persistent.conf`) | `pcloud-system-tuning.sh` |
+| Registro del sistema | Persistente en la tarjeta: máx. 500 MB (deja 1 GB libre) y 1 mes, vaciado cada minuto (`/etc/systemd/journald.conf.d/90-pcloud-persistent.conf`, [ADR-0035](adr/0035-menos-escrituras-en-la-tarjeta.md)) | `pcloud-system-tuning.sh` |
+| Swap | Solo zram (memoria comprimida, hasta 2 GB), sin `/var/swap` en la tarjeta (`/etc/rpi/swap.conf.d/80-pcloud-zram.conf`; solo Raspberry Pi OS con `rpi-swap`; rige desde el siguiente reinicio) | `pcloud-system-tuning.sh` |
 | Red tras un corte de luz | `/usr/local/sbin/pcloud-network-repair` + `pcloud-network-repair.service` (cada arranque, antes de NetworkManager); registro en `/var/log/pcloud-network-repair.log` ([ADR-0034](adr/0034-cortes-de-luz-red-y-alimentacion.md)) | `pcloud-install-network-repair.sh` |
 | Avisos de tensión baja | `pcloud-power-watch.{service,timer}` (cada 10 min, usuario `pcloud`); historial en `/var/lib/pcloud/power-watch/events.json` | `pcloud-install-power-watch.sh` |
 
@@ -64,7 +66,7 @@ sudo bash $D/pcloud-install-node.sh
 sudo bash $D/pcloud-install-packages.sh --execute --upgrade
 sudo bash $D/pcloud-bootstrap.sh --execute
 sudo bash $D/pcloud-mountpoint-guard.sh apply --execute
-sudo bash $D/pcloud-system-tuning.sh --execute
+sudo bash $D/pcloud-system-tuning.sh --execute             # el swap pasa a zram en el siguiente reinicio
 sudo bash $D/pcloud-install-network-repair.sh --execute    # la red se repara sola si un corte de luz la deja vacía
 # En el ordenador de desarrollo: bash deploy/dev/pack-release.sh y copia el paquete (§4). Luego:
 sudo bash $D/pcloud-deploy-release.sh install /tmp/pcloud-AAAAMMDDTHHMMSSZ.tar.gz
@@ -77,6 +79,7 @@ sudo bash $D/pcloud-ssh-hardening.sh apply --execute      # tras instalar una cl
 sudo bash $D/../diagnostics/pcloud-volume-check.sh --list  # localizar <UUID> y <SERIE_ATA>
 sudo bash $D/pcloud-fstab-entry.sh --uuid <UUID> --execute --mount
 sudo bash $D/pcloud-disk-write-cache.sh --serial <SERIE_ATA> --execute
+sudo bash $D/pcloud-disk-idle.sh --serial <SERIE_ATA> --execute    # opcional: el disco se para menos (§6 quater)
 sudo bash $D/pcloud-onboard-volume.sh --uuid <UUID> --execute
 ```
 
@@ -153,6 +156,8 @@ systemctl list-timers pcloud-power-watch.timer; sudo cat /var/lib/pcloud/power-w
 sudo pcloud-network-repair --dry-run     # «red configurada en netplan: …» = todo bien
 journalctl --list-boots | tail -n 5      # reinicios recientes (un corte de luz deja un arranque cortado)
 journalctl --disk-usage                  # registro del sistema (tope 500 MB)
+swapon --show; ls /var/swap              # solo /dev/zram0; /var/swap ya no existe (tras reiniciar)
+sudo hdparm -C /dev/sda                  # active/idle = girando; standby = parado
 ```
 
 El panel (Equipo → Alimentación) avisa de la tensión baja **ahora**, **desde el arranque** y, con `pcloud-power-watch`, **en los últimos 7 días** aunque el equipo se haya reiniciado («Hubo tensión baja hace poco»). `install.sh --check` da `system.throttled` y `system.undervoltage_7d`.
@@ -238,6 +243,45 @@ Dónde se ve:
   - «Hubo tensión baja hace poco», con la fecha del último aviso de los últimos 7 días, aunque el equipo se haya reiniciado (`pcloud-power-watch`).
 - **`install.sh --check`:** `system.throttled` (distinto de `0x0` = problema desde el arranque) y `system.undervoltage_7d` (avisos del kernel en 7 días).
 - **En el servidor:** `vcgencmd get_throttled` y `journalctl _TRANSPORT=kernel --since -7d | grep -i voltage`.
+
+**Si el disco va alimentado por el USB de la Pi**, que al menos se pare menos: cada vez que el motor vuelve a arrancar pide un pico de corriente. `pcloud-disk-idle.sh` (opcional) pone el APM del disco en 254 y su temporizador de reposo en 60 min (o nunca), y lo reaplica cada vez que se conecta ([ADR-0035](adr/0035-menos-escrituras-en-la-tarjeta.md)):
+
+```bash
+sudo bash /opt/pcloud/current/deploy/linux/setup/pcloud-disk-idle.sh --serial <SERIE_ATA>                                   # estado y plan
+sudo bash /opt/pcloud/current/deploy/linux/setup/pcloud-disk-idle.sh --serial <SERIE_ATA> --execute                         # se para tras 60 min sin uso
+sudo bash /opt/pcloud/current/deploy/linux/setup/pcloud-disk-idle.sh --serial <SERIE_ATA> --standby-minutes 0 --execute     # no se para nunca
+sudo bash /opt/pcloud/current/deploy/linux/setup/pcloud-disk-idle.sh --remove --execute                                     # quitar la regla
+```
+
+- Más minutos = menos picos y menos esperas de 5-10 s al despertar, a cambio de ~1 W y algo de calor mientras gira sin uso.
+- Si el disco o su puente USB rechazan el ajuste, el script lo dice y no instala nada. Algunos lo aceptan y lo ignoran: compruébalo pasado ese tiempo con `sudo hdparm -C /dev/sda` (`standby` = parado).
+- No sustituye a la alimentación propia: solo reduce cuántas veces se pide el pico.
+
+## 6 quinquies. Cuidar la tarjeta del sistema
+
+En la Raspberry Pi, el sistema, la base de datos y la configuración viven en la microSD. Un corte de luz mientras escribe puede dejar ficheros vacíos (§6 ter) y, con mala suerte, una tarjeta que no arranca. Cuanto menos se escribe, menos ocasiones hay ([ADR-0035](adr/0035-menos-escrituras-en-la-tarjeta.md)).
+
+**Lo que ya hace la instalación** (`pcloud-system-tuning.sh`):
+
+- **Swap solo en memoria (zram)**, sin `/var/swap` en la tarjeta. Hasta 2 GB, comprimido; con 8 GB de RAM casi no se usa. Cambia **en el siguiente reinicio**: después, `swapon --show` muestra solo `/dev/zram0` y `/var/swap` ya no existe. En una Pi de 1-2 GB con los visores puede faltar memoria antes; para volver al swap en fichero, borrar `/etc/rpi/swap.conf.d/80-pcloud-zram.conf` y reiniciar.
+- **Registro del sistema en la tarjeta, vaciado cada minuto.** Es el equilibrio entre escribir poco y no perder lo que explica un corte:
+  - Persistente, porque es lo que diagnostica los cortes (ADR-0034). En memoria se perdería al reiniciar, justo cuando hace falta.
+  - Cada minuto journald asegura en la tarjeta lo registrado (`SyncIntervalSec=1m`): un corte pierde como mucho el último minuto. Los mensajes críticos, como la tensión baja, se escriben al instante. Con 5 min (el valor anterior) se podían perder justo los minutos que explican el corte; con pocos segundos habría muchas escrituras pequeñas, las que más gastan una tarjeta.
+  - El tope (500 MB, al menos 1 GB libre, 1 mes) no cambia lo que se escribe: solo cuándo se borra lo viejo.
+- El servidor no registra cada petición (§4 bis), y el historial de tensión baja solo se escribe cuando hay avisos nuevos.
+
+**Lo que conviene hacer tú:**
+
+- **Tarjeta High Endurance o Max Endurance** (por ejemplo SanDisk High/Max Endurance o Samsung PRO Endurance), de 32 o 64 GB. Están hechas para escribir sin parar, como en las cámaras de vigilancia, y aguantan mucho más que una normal.
+- **Imagen completa de la tarjeta** después de instalar o actualizar y, por ejemplo, una vez al mes:
+  1. Apagar desde Ajustes (§8 quater) o con `sudo poweroff`, y esperar a que el LED verde se apague. Nunca sacar la tarjeta en marcha.
+  2. En otro ordenador, leer la tarjeta entera a un fichero: Win32 Disk Imager («Read») en Windows, o la utilidad de discos de Linux o macOS (crear imagen del disco entero).
+  3. Guardar la imagen fuera del servidor y **en privado**: lleva la contraseña del Wi-Fi, la base de datos y las claves del servidor.
+
+  Si la tarjeta se estropea, se graba la imagen en otra (Raspberry Pi Imager → «Use custom») y el equipo vuelve a como estaba ese día. Los ficheros de la nube no se pierden: están en el disco de datos. Lo cambiado en la web después de la imagen (cuentas, enlaces, llaves de acceso) sí vuelve atrás.
+- **Arrancar desde un SSD USB, solo con el USB resuelto.** Un SSD aguanta más escrituras que una tarjeta, pero en los puertos de la Pi suma consumo al del disco de datos (1,2 A entre todos, §6 quater), y si el disco del sistema se queda sin corriente se cae el equipo entero, no solo la nube. Primero hub alimentado o SSD con fuente propia; después, el cambio.
+
+**Por qué no se usa el sistema de solo lectura (overlay)** de `raspi-config`: con él, todo lo que se escribe vive en memoria y se pierde al reiniciar. Se perderían la base de datos (`/var/lib/pcloud/database`: cuentas, sesiones, llaves de acceso, enlaces), la configuración, la CA de Caddy, el estado de Tailscale, el registro del sistema y cualquier cambio de Wi-Fi. Llevar todo eso al disco de datos tampoco vale: el estado interno nunca va en el HDD (§1), porque el servidor tiene que arrancar y explicar qué pasa aunque falte el disco. No lo actives.
 
 ## 7. Runbook: cambiar de disco
 

@@ -36,6 +36,7 @@ Formato: Contexto → Decisión → Consecuencias → Alternativas. Un ADR acept
 | [0032](0032-reparacion-automatica-del-disco.md) | Reparación automática del disco tras un corte de luz (antes de montar y al pasar a solo lectura) | Aceptado |
 | [0033](0033-descargas-zip-con-progreso.md) | Descargas ZIP en dos fases (preparar y descargar), con el progreso siempre a la vista | Aceptado |
 | [0034](0034-cortes-de-luz-red-y-alimentacion.md) | Cortes de luz: la red se repara sola al arrancar y la tensión baja queda a la vista (también tras reiniciar) | Aceptado |
+| [0035](0035-menos-escrituras-en-la-tarjeta.md) | Menos escrituras en la tarjeta del sistema: swap solo en zram, registro vaciado cada minuto, disco que se para menos (opcional) y sin overlay de solo lectura | Aceptado |
 
 ## Pendientes
 

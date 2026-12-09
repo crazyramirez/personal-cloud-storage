@@ -22,14 +22,24 @@
 #
 #   Registro del sistema persistente y acotado: Raspberry Pi OS lo guarda solo en memoria
 #          (40-rpi-volatile-storage.conf) y se pierde al reiniciar, así que tras un cuelgue no
-#          hay forma de saber qué pasó. Se guarda en la tarjeta, como mucho 500 MB y 1 mes,
-#          volcando cada 5 min (pocas escrituras; los mensajes críticos, al instante). Con 50 MB
-#          una racha de reinicios por cortes de luz borró el registro del arranque que había que
-#          estudiar (ADR-0034): cada arranque tras un corte abre ficheros nuevos y el tope cuenta
-#          lo reservado, no lo escrito. Un tope mayor no escribe más en la tarjeta: solo borra
-#          más tarde. SystemKeepFree protege las tarjetas pequeñas. Reinicia systemd-journald.
+#          hay forma de saber qué pasó. Se guarda en la tarjeta, como mucho 500 MB y 1 mes.
+#          Con 50 MB una racha de reinicios por cortes de luz borró el registro del arranque que
+#          había que estudiar (ADR-0034): cada arranque tras un corte abre ficheros nuevos y el
+#          tope cuenta lo reservado, no lo escrito. Un tope mayor no escribe más en la tarjeta:
+#          solo borra más tarde. SystemKeepFree protege las tarjetas pequeñas.
+#          Vaciado a la tarjeta cada minuto (ADR-0035): un corte pierde como mucho el último
+#          minuto (los mensajes críticos, nunca: van al instante). Cuesta poco, porque el kernel
+#          ya escribe lo pendiente a los ~30 s y ext4 confirma cada 5 s. Reinicia systemd-journald.
 #          Deshacer: borrar /etc/systemd/journald.conf.d/90-pcloud-persistent.conf y
 #          `systemctl restart systemd-journald`.
+#
+#   Swap solo en memoria (zram), sin fichero en la tarjeta (ADR-0035). Solo en Raspberry Pi OS
+#          con rpi-swap (trixie): por defecto usa zram y además escribe en /var/swap las páginas
+#          que llevan tiempo sin usarse. Con Mechanism=zram no hay fichero ni escrituras en la
+#          tarjeta; zram de hasta 2 GB (como la RAM, con 2 GB de tope). No se toca el swap en
+#          marcha (rpi-swap lo desaconseja): rige desde el próximo arranque, y en ese arranque
+#          rpi-swap borra /var/swap. En otros sistemas no se toca nada.
+#          Deshacer: borrar /etc/rpi/swap.conf.d/80-pcloud-zram.conf y reiniciar.
 #
 # Uso:
 #   sudo bash pcloud-system-tuning.sh
@@ -71,14 +81,36 @@ JOURNAL_CONF=/etc/systemd/journald.conf.d/90-pcloud-persistent.conf
 JOURNAL_CONTENT='# Gestionado por pcloud-system-tuning.sh (Personal Cloud Storage).
 # Registro persistente para poder diagnosticar cuelgues y reinicios; acotado para cuidar la tarjeta.
 # Va después de 40-rpi-volatile-storage.conf de Raspberry Pi OS y lo sustituye.
-# 500M: aguanta una racha de reinicios por cortes de luz sin borrar el arranque del incidente.
+# 500M: aguanta una racha de reinicios por cortes de luz sin borrar el arranque del incidente
+# (ADR-0034); el tope no cambia lo que se escribe. 1m: un corte pierde como mucho el último minuto
+# (CRIT/ALERT/EMERG se vuelcan siempre al instante) por muy pocas escrituras más (ADR-0035).
 [Journal]
 Storage=persistent
 SystemMaxUse=500M
 SystemKeepFree=1G
 MaxRetentionSec=1month
-SyncIntervalSec=5m
+SyncIntervalSec=1m
 '
+
+# rpi-swap (Raspberry Pi OS trixie): zram sin fichero de respaldo en la tarjeta. Sus valores por
+# defecto son Mechanism=auto (= zram+file, con /var/swap) y zram como la RAM con 2 GB de tope.
+SWAP_CONF=/etc/rpi/swap.conf.d/80-pcloud-zram.conf
+SWAP_CONTENT='# Gestionado por pcloud-system-tuning.sh (Personal Cloud Storage). ADR-0035.
+# Swap solo en memoria comprimida: nada de /var/swap en la tarjeta. Rige desde el próximo arranque;
+# en ese arranque rpi-swap borra /var/swap.
+[Main]
+Mechanism=zram
+
+[Zram]
+# Tamaño como la RAM, con 2 GB de tope (Pi 4 de 2 GB → 2 GB; de 4 u 8 GB → 2 GB). Se reserva al
+# usarse y comprimido (zstd, ~3:1): con 8 GB de RAM apenas se toca.
+RamMultiplier=1
+MaxSizeMiB=2048
+'
+RPI_SWAP=0
+for gen in /usr/lib/systemd/system-generators/rpi-swap-generator /lib/systemd/system-generators/rpi-swap-generator; do
+  [ -e "$gen" ] && RPI_SWAP=1
+done
 
 WIFI_DEVS=()
 if command -v iw >/dev/null; then
@@ -100,6 +132,7 @@ done
 [ "$(cat "$LOGIND_CONF" 2>/dev/null)" = "$(printf '%s' "$LOGIND_CONTENT")" ] || PLAN+=("logind")
 [ "$(cat "$UDEV_RULE" 2>/dev/null)" = "$(printf '%s' "$UDEV_CONTENT")" ] || PLAN+=("udev")
 [ "$(cat "$JOURNAL_CONF" 2>/dev/null)" = "$(printf '%s' "$JOURNAL_CONTENT")" ] || PLAN+=("journal")
+if [ "$RPI_SWAP" -eq 1 ] && [ "$(cat "$SWAP_CONF" 2>/dev/null)" != "$(printf '%s' "$SWAP_CONTENT")" ]; then PLAN+=("swap"); fi
 for control in /sys/bus/usb/devices/*/power/control; do
   [ -f "$control" ] || continue
   [ "$(cat "$control" 2>/dev/null)" = on ] || PLAN+=("usb:$control")
@@ -117,7 +150,8 @@ else
       logind) echo "  escribir $LOGIND_CONF (logind ignora inactividad y teclas de suspender)" ;;
       udev) echo "  escribir $UDEV_RULE (USB siempre despierto)" ;;
       usb:*) echo "  on → ${item#usb:}" ;;
-      journal) echo "  escribir $JOURNAL_CONF (registro persistente, máx. 500 MB y 1 mes) y reiniciar systemd-journald" ;;
+      journal) echo "  escribir $JOURNAL_CONF (registro persistente, máx. 500 MB y 1 mes, vaciado cada minuto) y reiniciar systemd-journald" ;;
+      swap) echo "  escribir $SWAP_CONF (swap solo en zram, sin /var/swap en la tarjeta; rige desde el próximo arranque)" ;;
     esac
   done
   if [ "$EXECUTE" -ne 1 ]; then
@@ -148,6 +182,12 @@ else
         systemctl restart systemd-journald
         journalctl --flush 2>/dev/null || true
         ;;
+      swap)
+        install -d -m 0755 "$(dirname "$SWAP_CONF")"
+        printf '%s' "$SWAP_CONTENT" > "$SWAP_CONF"
+        chmod 0644 "$SWAP_CONF"
+        echo "  aviso: el swap cambia al reiniciar (sudo reboot); hasta entonces sigue como estaba"
+        ;;
     esac
   done
 fi
@@ -156,4 +196,6 @@ for dev in "${WIFI_DEVS[@]}"; do
   echo "$dev: $(iw dev "$dev" get power_save 2>/dev/null)"
 done
 echo "Registro: $(journalctl --disk-usage 2>/dev/null | sed 's/^Archived and active journals take up //')"
+SWAPS="$(swapon --noheadings --show=NAME,TYPE,SIZE 2>/dev/null | awk '{ printf "%s%s (%s, %s)", sep, $1, $2, $3; sep = ", " }')"
+echo "Swap: ${SWAPS:-ninguno}$([ -e /var/swap ] && echo " · /var/swap en la tarjeta")"
 echo "Suspensión: $(for t in "${SLEEP_TARGETS[@]}"; do printf '%s=%s ' "${t%.target}" "$(systemctl is-enabled "$t" 2>/dev/null || true)"; done)"
