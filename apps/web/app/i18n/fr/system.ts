@@ -80,6 +80,8 @@ export default {
   powerNowHint: 'L’alimentation ne fournit pas assez de courant : les disques peuvent se déconnecter. Utilisez l’alimentation officielle et un hub alimenté pour les disques.',
   powerPast: 'Tension faible détectée',
   powerPastHint: 'Des baisses de tension ont eu lieu depuis le dernier démarrage. Vérifiez l’alimentation et les disques USB.',
+  powerRecent: 'Tension basse récente',
+  powerRecentHint: 'Dernière alerte : {date} · {n} au cours des {days} derniers jours. Une baisse de tension peut redémarrer l’appareil et le laisser sans réseau. Utilisez l’alimentation officielle (5,1 V, 3 A) et une alimentation séparée pour le disque USB.',
   throttledNow: 'Processeur ralenti en ce moment',
   throttledPast: 'Le processeur a été ralenti depuis le démarrage',
   // Disque système

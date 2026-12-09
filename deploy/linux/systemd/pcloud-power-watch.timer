@@ -1,0 +1,14 @@
+# /etc/systemd/system/pcloud-power-watch.timer — lanza pcloud-power-watch.service (ADR-0034): a los
+# 2 min de arrancar (recoge lo que pasó antes del reinicio) y después cada 10 min.
+# Instalado por pcloud-install-power-watch.sh. No editar a mano.
+
+[Unit]
+Description=Personal Cloud Storage: avisos de tensión baja (cada 10 min)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target

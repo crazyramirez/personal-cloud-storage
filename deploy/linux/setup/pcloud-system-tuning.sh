@@ -22,8 +22,12 @@
 #
 #   Registro del sistema persistente y acotado: Raspberry Pi OS lo guarda solo en memoria
 #          (40-rpi-volatile-storage.conf) y se pierde al reiniciar, así que tras un cuelgue no
-#          hay forma de saber qué pasó. Se guarda en la tarjeta, como mucho 50 MB y 1 mes,
-#          volcando cada 5 min (pocas escrituras). Reinicia systemd-journald (no corta nada).
+#          hay forma de saber qué pasó. Se guarda en la tarjeta, como mucho 500 MB y 1 mes,
+#          volcando cada 5 min (pocas escrituras; los mensajes críticos, al instante). Con 50 MB
+#          una racha de reinicios por cortes de luz borró el registro del arranque que había que
+#          estudiar (ADR-0034): cada arranque tras un corte abre ficheros nuevos y el tope cuenta
+#          lo reservado, no lo escrito. Un tope mayor no escribe más en la tarjeta: solo borra
+#          más tarde. SystemKeepFree protege las tarjetas pequeñas. Reinicia systemd-journald.
 #          Deshacer: borrar /etc/systemd/journald.conf.d/90-pcloud-persistent.conf y
 #          `systemctl restart systemd-journald`.
 #
@@ -67,9 +71,10 @@ JOURNAL_CONF=/etc/systemd/journald.conf.d/90-pcloud-persistent.conf
 JOURNAL_CONTENT='# Gestionado por pcloud-system-tuning.sh (Personal Cloud Storage).
 # Registro persistente para poder diagnosticar cuelgues y reinicios; acotado para cuidar la tarjeta.
 # Va después de 40-rpi-volatile-storage.conf de Raspberry Pi OS y lo sustituye.
+# 500M: aguanta una racha de reinicios por cortes de luz sin borrar el arranque del incidente.
 [Journal]
 Storage=persistent
-SystemMaxUse=50M
+SystemMaxUse=500M
 SystemKeepFree=1G
 MaxRetentionSec=1month
 SyncIntervalSec=5m
@@ -112,7 +117,7 @@ else
       logind) echo "  escribir $LOGIND_CONF (logind ignora inactividad y teclas de suspender)" ;;
       udev) echo "  escribir $UDEV_RULE (USB siempre despierto)" ;;
       usb:*) echo "  on → ${item#usb:}" ;;
-      journal) echo "  escribir $JOURNAL_CONF (registro persistente, máx. 50 MB y 1 mes) y reiniciar systemd-journald" ;;
+      journal) echo "  escribir $JOURNAL_CONF (registro persistente, máx. 500 MB y 1 mes) y reiniciar systemd-journald" ;;
     esac
   done
   if [ "$EXECUTE" -ne 1 ]; then

@@ -80,6 +80,8 @@ export default {
   powerNowHint: 'Das Netzteil liefert nicht genug Strom: Die Festplatten können sich trennen. Verwenden Sie das offizielle Netzteil und einen USB-Hub mit Netzteil für die Festplatten.',
   powerPast: 'Es gab Unterspannung',
   powerPastHint: 'Seit dem letzten Start gab es Spannungseinbrüche. Prüfen Sie das Netzteil und die USB-Festplatten.',
+  powerRecent: 'Kürzlich Unterspannung',
+  powerRecentHint: 'Letzte Warnung: {date} · {n} in den letzten {days} Tagen. Ein Spannungseinbruch kann das Gerät neu starten und ohne Netzwerk lassen. Verwenden Sie das offizielle Netzteil (5,1 V, 3 A) und eine eigene Stromversorgung für die USB-Festplatte.',
   throttledNow: 'Prozessor derzeit gedrosselt',
   throttledPast: 'Der Prozessor wurde seit dem Start gedrosselt',
   // Disco del sistema

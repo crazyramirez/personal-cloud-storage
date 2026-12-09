@@ -80,6 +80,8 @@ export default {
   powerNowHint: '电源提供的电流不足：磁盘可能会断开连接。请使用官方电源，并为磁盘使用带电源的集线器。',
   powerPast: '曾出现电压过低',
   powerPastHint: '自上次启动以来出现过电压下降。请检查电源和 USB 磁盘。',
+  powerRecent: '最近出现过低电压',
+  powerRecentHint: '最近一次警告：{date} · 过去 {days} 天内 {n} 次。电压下降可能使设备重启并断开网络。请使用官方电源（5.1 V、3 A），并为 USB 磁盘单独供电。',
   throttledNow: '处理器当前已降速',
   throttledPast: '自启动以来处理器曾降速',
   // Disco del sistema

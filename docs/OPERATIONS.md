@@ -33,6 +33,9 @@ Plataformas soportadas: ver [Requisitos en el README](../README.md#requisitos). 
 | Vaciado de caché del HDD | `/etc/udev/rules.d/70-pcloud-disk-write-cache.rules` (por número de serie) | `pcloud-disk-write-cache.sh` ([ADR-0009](adr/0009-durabilidad-cache-y-directorios.md)) |
 | SSH | Solo clave; sin contraseña ni root; `/etc/ssh/sshd_config.d/10-pcloud.conf` | `pcloud-ssh-hardening.sh` |
 | Wi-Fi | Ahorro de energía desactivado (NetworkManager) | `pcloud-system-tuning.sh` |
+| Registro del sistema | Persistente en la tarjeta: máx. 500 MB (deja 1 GB libre) y 1 mes (`/etc/systemd/journald.conf.d/90-pcloud-persistent.conf`) | `pcloud-system-tuning.sh` |
+| Red tras un corte de luz | `/usr/local/sbin/pcloud-network-repair` + `pcloud-network-repair.service` (cada arranque, antes de NetworkManager); registro en `/var/log/pcloud-network-repair.log` ([ADR-0034](adr/0034-cortes-de-luz-red-y-alimentacion.md)) | `pcloud-install-network-repair.sh` |
+| Avisos de tensión baja | `pcloud-power-watch.{service,timer}` (cada 10 min, usuario `pcloud`); historial en `/var/lib/pcloud/power-watch/events.json` | `pcloud-install-power-watch.sh` |
 
 ## 2. Acceso SSH
 
@@ -62,10 +65,12 @@ sudo bash $D/pcloud-install-packages.sh --execute --upgrade
 sudo bash $D/pcloud-bootstrap.sh --execute
 sudo bash $D/pcloud-mountpoint-guard.sh apply --execute
 sudo bash $D/pcloud-system-tuning.sh --execute
+sudo bash $D/pcloud-install-network-repair.sh --execute    # la red se repara sola si un corte de luz la deja vacía
 # En el ordenador de desarrollo: bash deploy/dev/pack-release.sh y copia el paquete (§4). Luego:
 sudo bash $D/pcloud-deploy-release.sh install /tmp/pcloud-AAAAMMDDTHHMMSSZ.tar.gz
 sudo bash $D/pcloud-install-viewers.sh --execute           # opcional: ffmpeg + LibreOffice sin interfaz (visores)
 sudo bash $D/pcloud-install-service.sh --execute           # pcloud.service (arranca aunque no haya disco)
+sudo bash $D/pcloud-install-power-watch.sh --execute       # avisos de tensión baja en el panel (también tras reiniciar)
 sudo bash $D/pcloud-install-caddy.sh --execute             # HTTPS en la LAN; repetir si cambia la IP
 sudo bash $D/pcloud-ssh-hardening.sh apply --execute      # tras instalar una clave; luego 'confirm' desde una sesión nueva
 # Disco
@@ -143,7 +148,14 @@ bash /opt/pcloud/current/deploy/linux/setup/pcloud-mountpoint-guard.sh check
 cat /sys/block/sda/queue/write_cache     # debe decir "write back"
 vcgencmd get_throttled                   # solo Raspberry Pi: 0x0 = sin subtensión desde el arranque
 journalctl -k -b | grep -iE 'usb|exfat|ntfs|i/o error|reset|not properly unmounted'
+journalctl _TRANSPORT=kernel --since -7d | grep -i 'voltage'   # tensión baja en 7 días, también antes de reiniciar
+systemctl list-timers pcloud-power-watch.timer; sudo cat /var/lib/pcloud/power-watch/events.json
+sudo pcloud-network-repair --dry-run     # «red configurada en netplan: …» = todo bien
+journalctl --list-boots | tail -n 5      # reinicios recientes (un corte de luz deja un arranque cortado)
+journalctl --disk-usage                  # registro del sistema (tope 500 MB)
 ```
+
+El panel (Equipo → Alimentación) avisa de la tensión baja **ahora**, **desde el arranque** y, con `pcloud-power-watch`, **en los últimos 7 días** aunque el equipo se haya reiniciado («Hubo tensión baja hace poco»). `install.sh --check` da `system.throttled` y `system.undervoltage_7d`.
 
 ## 6. Runbook: tras una desconexión o un corte de corriente
 
@@ -160,6 +172,11 @@ sudo bash /opt/pcloud/current/deploy/linux/volume/pcloud-volume-repair.sh --dry-
 - `/LOST+FOUND` (en la raíz del disco, fuera de la nube): datos que `fsck` encontró sin fichero. Revisarlos y borrarlos a mano si no sirven.
 - Medido (2026-11-27, WD 5 TB, ~534.000 ficheros): una pasada tarda 4 min 47 s; reparar y verificar, ~10 min. Se recortó un directorio a su tamaño anotado y se eliminaron 2 entradas dañadas; 29 fragmentos (75 MB) quedaron en `/LOST+FOUND`.
 - `"phase":"failed"`: el disco sigue en solo lectura. `errors_left`/`io_error` apuntan a disco dañado o alimentación (`vcgencmd get_throttled`); `limit`, a más de 3 reparaciones en 24 h. Copiar lo importante y reiniciar (se vuelve a intentar al arrancar).
+- **La comprobación no retrasa la red ni Tailscale** ([ADR-0034](adr/0034-cortes-de-luz-red-y-alimentacion.md)). El disco se monta con `nofail`, así que el arranque no espera por él, y nada de la red va ordenado después del montaje. Durante esos minutos ya se puede entrar por SSH, por la web («Reparando el disco…») y por Tailscale; solo tarda más el «Startup finished» de systemd. Para comprobarlo tras un corte:
+  ```bash
+  systemd-analyze critical-chain NetworkManager.service tailscaled.service   # no debe salir pcloud-volume-repair ni srv-pcloud.mount
+  journalctl -b -o short-monotonic -u pcloud-volume-repair -u NetworkManager -u tailscaled | grep -E 'Start|Finished|activation'
+  ```
 
 Si systemd no vuelve a montar el disco solo al reconectarlo (comportamiento medido en F0, ver §8):
 
@@ -177,7 +194,50 @@ La interfaz muestra «El disco no responde» y la API devuelve `503` con `IO_STA
 3. **Reconectar físicamente:** desconectar el USB del disco, esperar 10 s y volver a conectarlo.
 4. Seguir el runbook §6: `pcloud-recover-volume.sh --execute` → `pcloud-volume-status`.
 5. Si los procesos de `pcloud` quedaron en estado D, reiniciar el servicio después de reconectar (`systemctl restart pcloud`). Si no termina, reiniciar el servidor.
-6. Causa más probable: **alimentación**. Un HDD alimentado solo por USB sufre con los picos de consumo (arranque del motor y CPU al máximo). Solución: fuente de alimentación adecuada para el servidor y hub USB con alimentación propia (o caja con fuente) para el disco.
+6. Causa más probable: **alimentación**. Un HDD alimentado solo por USB sufre con los picos de consumo (arranque del motor y CPU al máximo). Solución: fuente de alimentación adecuada para el servidor y hub USB con alimentación propia (o caja con fuente) para el disco (§6 quater).
+
+## 6 ter. Runbook: el equipo no tiene red tras un corte de luz
+
+**Normalmente no hay que hacer nada** ([ADR-0034](adr/0034-cortes-de-luz-red-y-alimentacion.md)). Si un corte de luz pilla a NetworkManager reescribiendo sus perfiles, los ficheros `/etc/netplan/90-NM-*.yaml` se quedan vacíos y el equipo arrancaría sin pedir IP. En cada arranque, antes de NetworkManager, `pcloud-network-repair.service` lo detecta:
+
+- Aparta los vacíos a `/var/backups/pcloud-netplan/<fecha>/`.
+- Si ya no queda ningún fichero que defina `wlan0` o `eth0`, restaura la red del primer arranque: `/boot/firmware/network-config`, la que grabó Raspberry Pi Imager.
+
+```bash
+sudo cat /var/log/pcloud-network-repair.log            # qué ha hecho y cuándo (nunca contiene la contraseña del Wi-Fi)
+journalctl -b -u pcloud-network-repair                 # este arranque
+sudo pcloud-network-repair --dry-run                   # qué haría ahora
+sudo ls -l /etc/netplan /var/backups/pcloud-netplan/*  # perfiles actuales y apartados
+```
+
+- **Vuelve con la red del primer arranque.** Si después se cambió de Wi-Fi a mano (`nmcli`, `nmtui`), vuelve el original: hay que configurarlo otra vez con `nmtui` desde el teclado del equipo o por cable.
+- **Si aun así no hay red** (equipo sin `network-config` o con una red que ya no existe): apagar, sacar la tarjeta y, en otro ordenador con Linux, montar su partición del sistema. En ella:
+  1. Comprobar `ls -l etc/netplan/`.
+  2. Apartar los ficheros de 0 bytes.
+  3. Copiar `boot/firmware/network-config` (partición de arranque) a `etc/netplan/50-cloud-init.yaml`.
+  4. Dejarlo con `chmod 600` y dueño `root:root`.
+
+  Es lo mismo que hace el servicio. En Windows solo se ve la partición de arranque: ahí se puede corregir `network-config`, pero ese fichero solo se usa en el primer arranque o cuando el servicio restaura.
+- Instalarlo o actualizarlo a mano: `sudo bash /opt/pcloud/current/deploy/linux/setup/pcloud-install-network-repair.sh --execute` (lo hace `install.sh`). Sin `--execute` muestra el plan y el diagnóstico de hoy.
+- Causa de fondo: el corte. Revisar la alimentación (§6 quater).
+
+## 6 quater. Alimentación de la Raspberry Pi
+
+Una Raspberry Pi 4 con un disco USB necesita:
+
+- **Fuente oficial de 5,1 V y 3 A** (USB-C) o equivalente de calidad. Nada de power banks, cargadores de móvil ni cables largos o finos: un cable flojo da tensión baja aunque la fuente sea buena.
+- **El disco USB con alimentación propia** (caja con fuente) **o en un hub USB alimentado**. La Pi solo da 1,2 A entre todos sus puertos USB, y un disco de 2,5" puede pedir más al arrancar el motor. Obligatorio para discos de 3,5"; muy recomendable para los de 2,5" (ADR-0008). Lo mismo para el disco de la copia de seguridad (§8 bis).
+
+Con tensión baja el kernel avisa (*«hwmon hwmon1: Undervoltage detected!»*) y la Pi baja la velocidad. Primero el disco deja de responder o se desconecta (§6 bis). Si la caída es fuerte, el equipo se reinicia: es lo que vacía los perfiles de red (§6 ter) y deja el disco por reparar (§6).
+
+Dónde se ve:
+
+- **Panel → Equipo → Alimentación:**
+  - «Tensión baja ahora» (rojo).
+  - «Hubo tensión baja» (desde el arranque).
+  - «Hubo tensión baja hace poco», con la fecha del último aviso de los últimos 7 días, aunque el equipo se haya reiniciado (`pcloud-power-watch`).
+- **`install.sh --check`:** `system.throttled` (distinto de `0x0` = problema desde el arranque) y `system.undervoltage_7d` (avisos del kernel en 7 días).
+- **En el servidor:** `vcgencmd get_throttled` y `journalctl _TRANSPORT=kernel --since -7d | grep -i voltage`.
 
 ## 7. Runbook: cambiar de disco
 

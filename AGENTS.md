@@ -52,7 +52,8 @@ S: curl -fsSL https://raw.githubusercontent.com/crazyramirez/personal-cloud-stor
 | `system.internet` | `no` → sin conexión a GitHub: resolverlo antes |
 | `system.sudo_nopasswd` | `yes` → puedes ejecutar el instalador tú. `no` → lo ejecuta la persona (§2.3) |
 | `system.memory_mb`, `system.root_free_mb` | < 900 MB de RAM funciona justo. Con poco espacio libre en el disco del sistema (unos pocos GB; los visores ocupan ~700 MB) la instalación puede fallar |
-| `system.throttled` | Solo Raspberry Pi. Distinto de `0x0` → **alimentación insuficiente**: avisa (fuente oficial, no power bank; hub con alimentación para discos exigentes) antes de seguir |
+| `system.throttled` | Solo Raspberry Pi. Distinto de `0x0` → **alimentación insuficiente**: avisa (fuente oficial de 5,1 V y 3 A, no power bank; disco con alimentación propia o en hub alimentado) antes de seguir |
+| `system.undervoltage_7d` | Avisos de tensión baja del kernel en 7 días, también de antes de un reinicio (`unknown` si tu usuario no puede leer el diario). Mayor que 0 → el mismo aviso que `system.throttled` ([OPERATIONS §6 quater](docs/OPERATIONS.md#6-quater-alimentación-de-la-raspberry-pi)) |
 | `pcloud.installed`, `pcloud.release` | Si ya está instalado, reinstalar = actualizar (idempotente) |
 | `pcloud.health`, `pcloud.needs_owner`, `pcloud.mounted`, `pcloud.volume_state` | Estado de una instalación existente |
 | `tailscale.*` | Solo si está instalado: `installed`, `connected` y, conectado, `magicdns`, `cert_domain` (vacío = «HTTPS Certificates» sin activar), `key_expiry` (fecha o `disabled`) y `caddy_site` (§2.7) |
@@ -139,6 +140,7 @@ Repite `--check` entre pasos (no en bucle continuo) para saber cuándo la person
 | `pcloud.volume_state` distinto de `READY` con el disco conectado | Si está reparando, esperar unos minutos (`/run/pcloud-volume-repair/status.json`). Si no, [OPERATIONS §6](docs/OPERATIONS.md#6-runbook-tras-una-desconexión-o-un-corte-de-corriente) |
 | «El disco no responde» / `IO_STALLED` | Casi siempre alimentación: [OPERATIONS §6 bis](docs/OPERATIONS.md#6-bis-runbook-el-disco-no-responde-io_stalled--io_timeout) |
 | No abre `https://<host>.local` desde el móvil | Probar con la IP; mismo Wi-Fi; algunos Android no resuelven `.local` |
+| El servidor no aparece en la red tras un corte de luz | Suele arreglarse solo en el arranque ([ADR-0034](docs/adr/0034-cortes-de-luz-red-y-alimentacion.md)). Si no: [OPERATIONS §6 ter](docs/OPERATIONS.md#6-ter-runbook-el-equipo-no-tiene-red-tras-un-corte-de-luz) (lo hace la persona con la tarjeta en la mano). Después, revisar la alimentación |
 | Cambiar de disco | [OPERATIONS §7](docs/OPERATIONS.md#7-runbook-cambiar-de-disco) (desvincular es explícito y a mano) |
 
 **Actualizar o reparar:** repetir §2.2-2.5 con el mismo comando. Es idempotente, reutiliza el disco vinculado y vuelve sola a la versión anterior si la nueva falla.

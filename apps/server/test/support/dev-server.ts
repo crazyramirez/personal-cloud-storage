@@ -14,6 +14,7 @@
  *   (el disco de copia simulado es una carpeta temporal; /__dev/slow también ralentiza la copia)
  * Enlaces para compartir: la puerta de invitados se sirve en /s/… de este mismo servidor.
  *   /__dev/funnel-deny (Funnel sin permitir en Tailscale) · /__dev/funnel-allow
+ * Tensión baja en los últimos días (Panel → Equipo, se ve en ≤30 s): /__dev/undervoltage · -clear
  */
 
 import type { VolumeRepairStatus } from '@pcloud/contracts';
@@ -99,7 +100,9 @@ const backup = new BackupService({
 });
 await backup.start(1000);
 // En Windows no hay /proc: el monitor usa os.* y deja la temperatura y la alimentación en null.
-const resources = new ResourceMonitor();
+// Historial de tensión baja simulado (pcloud-power-watch): /__dev/undervoltage y -clear (se ve en ≤30 s).
+const powerLogFile = path.join(harness.root, '..', `${path.basename(harness.root)}-power-watch.json`);
+const resources = new ResourceMonitor({ powerLogFile });
 resources.start();
 
 // Puerta de invitados simulada: «Funnel» responde al instante con la dirección de este servidor.
@@ -197,6 +200,8 @@ const server = http.createServer((request, response) => {
     else if (action === 'backup-unplug') simulated = [];
     else if (action === 'funnel-deny') funnelAllowed = false;
     else if (action === 'funnel-allow') funnelAllowed = true;
+    else if (action === 'undervoltage') void writeFile(powerLogFile, JSON.stringify({ undervoltage: [new Date(Date.now() - 26 * 3_600_000).toISOString(), new Date(Date.now() - 3 * 3_600_000).toISOString()] }));
+    else if (action === 'undervoltage-clear') void writeFile(powerLogFile, JSON.stringify({ undervoltage: [] }));
     response.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end(`volumen: ${harness.gate.state} (generación ${harness.gate.generation})\n`);
     return;
   }

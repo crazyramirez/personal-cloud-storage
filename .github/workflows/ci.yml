@@ -90,6 +90,12 @@ jobs:
           if sudo touch /srv/pcloud/prueba; then echo "ERROR: se pudo escribir sin disco"; exit 1; fi
           sudo systemctl start srv-pcloud.mount
           pcloud-volume-status
+          # Cortes de luz (ADR-0034): las unidades nuevas arrancan de verdad. Con la red bien
+          # configurada, pcloud-network-repair no cambia nada.
+          systemctl is-enabled pcloud-network-repair.service pcloud-power-watch.timer
+          sudo systemctl start pcloud-network-repair.service pcloud-power-watch.service
+          sudo journalctl -u pcloud-network-repair -u pcloud-power-watch -n 20 --no-pager
+          sudo test -s /var/lib/pcloud/power-watch/events.json
       - name: Diagnóstico posterior (--check)
         run: |
           bash install.sh --check | tee "$RUNNER_TEMP/check-after.txt"

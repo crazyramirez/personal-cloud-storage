@@ -1,7 +1,7 @@
 /**
  * Recursos del equipo para el panel: CPU, temperatura, memoria, red, disco del sistema y
- * alimentación (Raspberry Pi). Solo lectura de /proc y /sys (y `vcgencmd` cada 30 s si existe):
- * nada toca los discos de datos.
+ * alimentación (Raspberry Pi). Solo lectura de /proc y /sys (y, cada 30 s, `vcgencmd` si existe y
+ * el historial de tensión baja de pcloud-power-watch): nada toca los discos de datos.
  *
  * Se muestrea cada 5 s y se guardan los últimos 15 min para las gráficas. Cada lectura es un
  * fichero pequeño del kernel: el coste es despreciable incluso en una Raspberry Pi.
@@ -12,6 +12,7 @@ import { readdir, readFile, statfs } from 'node:fs/promises';
 import os from 'node:os';
 import { promisify } from 'node:util';
 import type { ResourcesResponse } from '@pcloud/contracts';
+import { POWER_LOG_FILE, readPowerLog } from './power-log.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -98,9 +99,16 @@ export class ResourceMonitor {
   #rxBps = 0;
   #txBps = 0;
   #power: ResourcesResponse['power'] = null;
+  #powerLog: ResourcesResponse['powerLog'] = null;
   #powerAt = 0;
+  readonly #powerLogFile: string;
   #static: { model: string | null; os: string | null } | null = null;
   readonly #history = { at: [] as number[], cpu: [] as number[], temp: [] as Array<number | null>, mem: [] as number[], rx: [] as number[], tx: [] as number[] };
+
+  /** `powerLogFile`: historial de tensión baja de pcloud-power-watch (system/power-log.ts). */
+  constructor(options: { powerLogFile?: string } = {}) {
+    this.#powerLogFile = options.powerLogFile ?? POWER_LOG_FILE;
+  }
 
   start(): void {
     void this.sample();
@@ -140,6 +148,7 @@ export class ResourceMonitor {
       if (now - this.#powerAt >= POWER_EVERY_MS) {
         this.#powerAt = now;
         this.#power = await this.#readPower();
+        this.#powerLog = await readPowerLog(this.#powerLogFile, new Date(now));
       }
       const h = this.#history;
       h.at.push(now);
@@ -185,6 +194,7 @@ export class ResourceMonitor {
       systemDisk: root === null ? null : { totalBytes: root.blocks * root.bsize, freeBytes: root.bavail * root.bsize },
       network: { rxBytesPerSecond: Math.round(this.#rxBps), txBytesPerSecond: Math.round(this.#txBps) },
       power: this.#power,
+      powerLog: this.#powerLog,
       host: { name: os.hostname(), model: this.#static.model, os: this.#static.os, kernel: os.release(), node: process.version },
       uptimeSeconds: Math.round(os.uptime()),
       app: { memoryBytes: app.rss, uptimeSeconds: Math.round(process.uptime()) },

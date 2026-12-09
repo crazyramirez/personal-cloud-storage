@@ -1,0 +1,33 @@
+# /etc/systemd/system/pcloud-network-repair.service — en cada arranque, ANTES de NetworkManager,
+# comprueba que la configuración de red de netplan no se ha quedado vacía por un corte de luz y, si
+# es así, vuelve a poner la del primer arranque (/boot/firmware/network-config) (ADR-0034).
+# Instalado por pcloud-install-network-repair.sh. No editar a mano.
+#
+# El script va en /usr/local/sbin y no en la release (/opt/pcloud/current): la red es lo que hace
+# falta para arreglar todo lo demás, así que no puede depender de que la release esté bien.
+# Con la red bien configurada termina en milisegundos y no cambia nada.
+
+[Unit]
+Description=Personal Cloud Storage: repara la configuración de red si un corte de luz la dejó vacía
+# Sin las dependencias por defecto (sysinit.target, basic.target) para poder ir antes que la red.
+DefaultDependencies=no
+# Hace falta / con escritura y /boot/firmware montado. Después de cloud-init-local, que en un primer
+# arranque escribe esa misma configuración (si no existe la unidad, el orden no tiene efecto).
+After=local-fs.target systemd-remount-fs.service cloud-init-local.service
+Before=network-pre.target NetworkManager.service systemd-networkd.service shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+ConditionPathIsDirectory=/etc/netplan
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pcloud-network-repair
+# Normalmente milisegundos; netplan generate, un par de segundos. Nunca debe frenar el arranque.
+TimeoutStartSec=2min
+# Aislamiento mínimo a propósito: netplan generate tiene que ver las interfaces y avisar a systemd
+# como cuando lo ejecuta cloud-init; un aislamiento de más podría impedir justo la reparación.
+NoNewPrivileges=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

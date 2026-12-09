@@ -80,6 +80,8 @@ export default {
   powerNowHint: 'L’alimentatore non fornisce corrente sufficiente: i dischi potrebbero scollegarsi. Usa l’alimentatore ufficiale e un hub alimentato per i dischi.',
   powerPast: 'C’è stata tensione bassa',
   powerPastHint: 'Dall’ultimo avvio ci sono stati cali di tensione. Controlla l’alimentatore e i dischi USB.',
+  powerRecent: 'Tensione bassa di recente',
+  powerRecentHint: 'Ultimo avviso: {date} · {n} negli ultimi {days} giorni. Un calo di tensione può riavviare il dispositivo e lasciarlo senza rete. Usa l’alimentatore ufficiale (5,1 V, 3 A) e un’alimentazione separata per il disco USB.',
   throttledNow: 'Processore rallentato ora',
   throttledPast: 'Il processore ha rallentato dall’avvio',
   // Disco del sistema

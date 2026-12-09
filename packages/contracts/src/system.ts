@@ -36,6 +36,18 @@ export const ResourcesResponse = Type.Object({
       heatLimitSinceBoot: Type.Boolean(),
     }),
   ),
+  /**
+   * Avisos de tensión baja que el kernel dejó en el registro del sistema en los últimos `days`
+   * días, también de arranques anteriores (un corte por falta de corriente reinicia el equipo y
+   * `power` lo olvida). Los recoge pcloud-power-watch (ADR-0034); null si no está instalado.
+   */
+  powerLog: Nullable(
+    Type.Object({
+      days: Type.Integer(),
+      undervoltageCount: Type.Integer(),
+      lastUndervoltageAt: Nullable(Type.String()),
+    }),
+  ),
   host: Type.Object({ name: Type.String(), model: Nullable(Type.String()), os: Nullable(Type.String()), kernel: Type.String(), node: Type.String() }),
   uptimeSeconds: Type.Number(),
   app: Type.Object({ memoryBytes: Bytes, uptimeSeconds: Type.Number() }),

@@ -1,0 +1,52 @@
+# /etc/systemd/system/pcloud-power-watch.service — avisos de tensión baja del kernel (ADR-0034).
+# Instalado por pcloud-install-power-watch.sh; lo lanza pcloud-power-watch.timer. No editar a mano.
+#
+# Busca «Undervoltage detected!» en el registro del sistema de los últimos 30 días (también de
+# arranques anteriores: un corte por falta de corriente reinicia el equipo) y lo guarda en
+# /var/lib/pcloud/power-watch/events.json para el panel. Corre como pcloud con el grupo
+# systemd-journal para que el servidor web (pcloud.service) no necesite leer el diario. Solo lee el
+# diario y escribe en esa carpeta; nunca toca el disco de datos.
+
+[Unit]
+Description=Personal Cloud Storage: avisos de tensión baja del registro del sistema
+After=systemd-journald.service systemd-journal-flush.service
+
+[Service]
+Type=oneshot
+User=pcloud
+Group=pcloud
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/opt/pcloud/current
+ExecStart=/usr/local/bin/node /opt/pcloud/current/apps/server/src/cli/power-watch.ts
+Environment=NODE_ENV=production
+TimeoutStartSec=5min
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+MemoryMax=256M
+TasksMax=32
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pcloud/power-watch
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any

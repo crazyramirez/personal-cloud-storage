@@ -74,12 +74,20 @@ const temperature = computed(() => {
 });
 
 const power = computed(() => {
-  const p = data.value?.power;
-  if (p === null || p === undefined) return null;
-  if (p.undervoltageNow) return { tone: 'danger', title: t('system.powerNow'), hint: t('system.powerNowHint') };
-  if (p.undervoltageSinceBoot) return { tone: 'warn', title: t('system.powerPast'), hint: t('system.powerPastHint') };
-  if (p.throttledNow || p.heatLimitNow) return { tone: 'warn', title: t('system.throttledNow'), hint: '' };
-  if (p.throttledSinceBoot) return { tone: 'warn', title: t('system.throttledPast'), hint: '' };
+  const p = data.value?.power ?? null;
+  // Avisos del registro del kernel de los últimos días, también de antes de un reinicio (ADR-0034):
+  // un corte por falta de corriente reinicia el equipo y `power` vuelve a «Correcta».
+  const log = data.value?.powerLog ?? null;
+  const recent = log !== null && log.undervoltageCount > 0 && log.lastUndervoltageAt !== null ? { ...log, lastUndervoltageAt: log.lastUndervoltageAt } : null;
+  if (p === null && recent === null) return null;
+  if (p?.undervoltageNow) return { tone: 'danger', title: t('system.powerNow'), hint: t('system.powerNowHint') };
+  if (p?.undervoltageSinceBoot) return { tone: 'warn', title: t('system.powerPast'), hint: t('system.powerPastHint') };
+  if (recent !== null) {
+    const hint = t('system.powerRecentHint', { date: formatDate(recent.lastUndervoltageAt), n: recent.undervoltageCount, days: recent.days });
+    return { tone: 'warn', title: t('system.powerRecent'), hint };
+  }
+  if (p?.throttledNow || p?.heatLimitNow) return { tone: 'warn', title: t('system.throttledNow'), hint: '' };
+  if (p?.throttledSinceBoot) return { tone: 'warn', title: t('system.throttledPast'), hint: '' };
   return { tone: 'ok', title: t('system.powerOk'), hint: t('system.powerOkHint') };
 });
 

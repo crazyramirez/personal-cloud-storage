@@ -171,6 +171,16 @@ if [ "$CHECK" -eq 1 ]; then
   kv system.memory_mb "$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)"
   kv system.root_free_mb "$(df -Pm / 2>/dev/null | awk 'NR == 2 { print $4 }')"
   if command -v vcgencmd >/dev/null; then kv system.throttled "$(vcgencmd get_throttled 2>/dev/null | cut -d= -f2)"; fi
+  # Avisos de tensión baja del kernel en 7 días, también de antes de un reinicio (ADR-0034): un
+  # corte por falta de corriente reinicia el equipo y borra lo que dice get_throttled. Sin root, leer
+  # el diario del sistema pide los grupos adm o systemd-journal (el usuario de Raspberry Pi OS va en adm).
+  if command -v journalctl >/dev/null; then
+    if [ "$(id -u)" -eq 0 ] || id -nG | grep -qwE 'adm|systemd-journal'; then
+      kv system.undervoltage_7d "$({ journalctl -q --no-pager -o cat --since=-7d _TRANSPORT=kernel 2>/dev/null | grep -ciE 'under-?voltage detected'; } || true)"
+    else
+      kv system.undervoltage_7d unknown
+    fi
+  fi
   if [ "$(id -u)" -eq 0 ]; then kv system.root yes; kv system.sudo_nopasswd yes
   else kv system.root no; kv system.sudo_nopasswd "$(yn sudo -n true)"; fi
   kv system.internet "$(yn curl -fsS --max-time 8 -o /dev/null https://api.github.com)"
@@ -358,6 +368,7 @@ else
   run "proteger el punto de montaje $MP" bash "$SETUP/pcloud-mountpoint-guard.sh" apply --execute
 fi
 run "ajustes del sistema" bash "$SETUP/pcloud-system-tuning.sh" --execute
+run "preparar la reparación de la red al arrancar (cortes de luz)" bash "$SETUP/pcloud-install-network-repair.sh" --execute
 ok "Node.js $(node --version), usuario «pcloud», $MP protegido (sin disco nadie puede escribir ahí)"
 
 # ── 5. Aplicación ─────────────────────────────────────────────────────────────────────────────
@@ -390,6 +401,7 @@ ok "pcloud.service activo (arranca solo con el equipo, aunque no haya disco)"
 run "preparar la copia de seguridad en disco externo" bash "$SETUP/pcloud-install-backup.sh" --execute
 ok "Copia de seguridad lista: conecta un disco USB externo y elígelo en Ajustes"
 run "preparar reinicio y apagado desde Ajustes" bash "$SETUP/pcloud-install-power.sh" --execute
+run "preparar los avisos de tensión baja" bash "$SETUP/pcloud-install-power-watch.sh" --execute
 run "preparar la reparación automática del disco (cortes de luz)" bash "$SETUP/pcloud-install-volume-repair.sh" --execute
 ok "Si se va la luz, al volver el disco se revisa y se repara solo antes de usarlo"
 

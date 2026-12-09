@@ -79,6 +79,8 @@ const es = {
   powerNowHint: 'La fuente no da suficiente corriente: los discos pueden desconectarse. Usa la fuente oficial y un hub alimentado para los discos.',
   powerPast: 'Hubo tensión baja',
   powerPastHint: 'Desde el último arranque ha habido caídas de tensión. Revisa la fuente y los discos USB.',
+  powerRecent: 'Hubo tensión baja hace poco',
+  powerRecentHint: 'Último aviso: {date} · {n} en los últimos {days} días. Una caída de tensión puede reiniciar el equipo y dejarlo sin red. Usa la fuente oficial (5,1 V, 3 A) y alimentación propia para el disco USB.',
   throttledNow: 'Procesador ralentizado ahora',
   throttledPast: 'El procesador se ralentizó desde el arranque',
   // Disco del sistema
@@ -181,6 +183,8 @@ export default {
     powerNowHint: 'The power supply isn’t providing enough current: the disks may disconnect. Use the official power supply and a powered hub for the disks.',
     powerPast: 'There was low voltage',
     powerPastHint: 'There have been voltage drops since the last boot. Check the power supply and the USB disks.',
+    powerRecent: 'Recent low voltage',
+    powerRecentHint: 'Last warning: {date} · {n} in the last {days} days. A voltage drop can restart the server and leave it offline. Use the official power supply (5.1 V, 3 A) and a separate power source for the USB disk.',
     throttledNow: 'Processor slowed down now',
     throttledPast: 'The processor slowed down since boot',
     systemDisk: 'System disk',
