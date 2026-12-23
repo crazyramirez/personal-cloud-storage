@@ -13,8 +13,10 @@
    # Solo la red de casa y Tailscale; nunca Internet (AGENTS.md, regla 4).
    hosts allow = 127.0.0.1 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10
    hosts deny = ALL
-   # Cifrado si el cliente lo admite (todos los Windows y macOS actuales).
-   server smb encrypt = desired
+   # Cifrado y firma obligatorios. SMB3 siempre los admite (Windows 8+, macOS 10.10+): sin exigirlos,
+   # alguien en la misma red podría negociar una conexión sin cifrar.
+   server smb encrypt = required
+   server signing = mandatory
    # Sin invitados ni sesiones anónimas.
    map to guest = never
    restrict anonymous = 2

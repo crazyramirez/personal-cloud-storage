@@ -70,5 +70,13 @@ for file in "$INBOX"/*.req; do
   esac
 done
 
+# systemd relanza este agente mientras quede algo en el buzón. Lo que no es una petición se retira;
+# si no se puede (p. ej. una carpeta), se espera un poco para no repetir sin descanso.
+find "$INBOX" -mindepth 1 -maxdepth 1 ! -type d ! -name '*.req' -mmin +1 -exec rm -f -- {} + 2>/dev/null || true
+if [ -n "$(find "$INBOX" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)" ]; then
+  log "hay una carpeta en el buzón: no es una petición y no se toca"
+  sleep 10
+fi
+
 find "$OUTBOX" -maxdepth 1 -type f -name '*.json' -mmin +10 -exec rm -f -- {} + 2>/dev/null || true
 exit 0

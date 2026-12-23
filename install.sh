@@ -29,6 +29,9 @@
 # Variables: PCLOUD_REPO=usuario/repo para instalar desde un fork.
 # Registro completo de la instalación: /var/log/pcloud-install.log
 
+# Todo va dentro de una llave: bash no ejecuta nada hasta haberlo leído entero, así que una descarga
+# cortada a medias (curl | bash) no deja una instalación a medias.
+{
 set -euo pipefail
 export LC_ALL=C.UTF-8 2>/dev/null || export LC_ALL=C
 
@@ -88,7 +91,8 @@ die()  {
 run() {
   local what="$1"; shift
   echo "+ $*" >>"$LOG"
-  if ! "$@" >>"$LOG" 2>&1; then die "Falló: $what"; fi
+  # </dev/null: con «curl … | bash» la entrada estándar es este mismo script.
+  if ! "$@" >>"$LOG" 2>&1 </dev/null; then die "Falló: $what"; fi
 }
 
 # Preguntas: se leen de la terminal aunque el script llegue por una tubería (curl | sudo bash).
@@ -118,10 +122,18 @@ ask_choice() {  # ask_choice "pregunta" defecto máximo → número elegido en s
 # ── Discos compatibles (exFAT/NTFS que no son el disco del sistema) ─────────────────────────
 
 field() { [[ "$2" =~ $1=\"([^\"]*)\" ]] && printf '%s' "${BASH_REMATCH[1]}"; }
+# Discos físicos que hay debajo de un dispositivo, uno por línea. -s sube por LVM, LUKS y RAID hasta
+# el disco: mirar solo el padre directo no reconocería un sistema cifrado o en LVM.
+disks_under() { lsblk -nsrpo NAME,TYPE -- "$1" 2>/dev/null | awk '$2 == "disk" { print $1 }' | sort -u; }
+system_disks() {
+  local mountpoint source
+  for mountpoint in / /usr /var /home /boot /boot/firmware /boot/efi; do
+    source="$(findmnt -nvro SOURCE --mountpoint "$mountpoint" 2>/dev/null | head -n1 || true)"
+    case "$source" in /dev/*) disks_under "$source" ;; esac
+  done | sort -u
+}
 scan_disks() {
-  ROOT_SRC="$(findmnt -no SOURCE / 2>/dev/null || true)"
-  ROOT_DISK="$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null | head -n1 || true)"
-  if [ -n "$ROOT_DISK" ]; then ROOT_DISK="/dev/$ROOT_DISK"; fi
+  SYSTEM_DISKS="$(system_disks || true)"
 
   CAND_DEV=() CAND_UUID=() CAND_FS=() CAND_DESC=() CAND_MP=() CAND_PK=()
   CAND_SIZE=() CAND_LABEL=() CAND_MODEL=() CAND_TRAN=()
@@ -132,7 +144,8 @@ scan_disks() {
     uuid="$(field UUID "$line" || true)"
     pk="$(field PKNAME "$line" || true)"
     [ -n "$uuid" ] || continue
-    if [ -n "$pk" ] && [ "$pk" = "$ROOT_DISK" ]; then continue; fi
+    # Nunca una partición del disco del sistema. Si no se sabe cuál es, no se ofrece ninguno.
+    if [ -z "$SYSTEM_DISKS" ] || grep -qxFf <(disks_under "$dev") <<<"$SYSTEM_DISKS"; then continue; fi
     size="$(field SIZE "$line" || true)"
     label="$(field LABEL "$line" || true)"
     model="$(lsblk -dno MODEL "${pk:-$dev}" 2>/dev/null | xargs || true)"
@@ -332,14 +345,11 @@ else
   TARBALL="$WORK/$(basename "$URL")"
   info "Descargando ${TAG:-} ($(basename "$URL"))…"
   run "descargar la release" curl -fsSL --proto '=https' --retry 3 -o "$TARBALL" "$URL"
-  if curl -fsSL --proto '=https' --retry 3 -o "$TARBALL.sha256" "$URL.sha256" 2>>"$LOG"; then
-    EXPECTED="$(awk '{ print $1; exit }' "$TARBALL.sha256")"
-    ACTUAL="$(sha256sum "$TARBALL" | awk '{ print $1 }')"
-    [ "$EXPECTED" = "$ACTUAL" ] || die "La suma SHA-256 de la descarga no coincide: no se instala nada."
-    ok "Descargada y verificada (SHA-256): ${TAG:-} $(basename "$URL")"
-  else
-    warn "La release no publica suma SHA-256 aparte; se verificará su manifiesto interno."
-  fi
+  run "descargar la suma SHA-256 de la release" curl -fsSL --proto '=https' --retry 3 -o "$TARBALL.sha256" "$URL.sha256"
+  EXPECTED="$(awk '{ print $1; exit }' "$TARBALL.sha256")"
+  ACTUAL="$(sha256sum "$TARBALL" | awk '{ print $1 }')"
+  [ "$EXPECTED" = "$ACTUAL" ] || die "La suma SHA-256 de la descarga no coincide: no se instala nada."
+  ok "Descargada y verificada (SHA-256): ${TAG:-} $(basename "$URL")"
 fi
 
 NAME="$(basename "$TARBALL" .tar.gz)"
@@ -489,6 +499,23 @@ if [ "$PICK" -ge 0 ]; then
   DISK_OK=1
 fi
 
+# Carpeta de red (opcional, ADR-0021): si ya estaba activada, se actualiza con la release. Su script
+# exige el disco listo; el servicio acaba de reiniciarse y puede tardar unos segundos en verlo.
+if [ -f /etc/pcloud/smb.json ]; then
+  for _ in $(seq 1 30); do
+    if grep -q '"volumeState":"READY"' <<<"$(curl -fsS --max-time 5 http://127.0.0.1:3000/api/v1/system/health 2>/dev/null || true)"; then break; fi
+    sleep 2
+  done
+  # Con el nombre que ya tiene: una actualización no le cambia la carpeta a nadie.
+  SMB_SHARE="$(sed -n 's/^ *"share": *"\([A-Za-z0-9][A-Za-z0-9_-]*\)".*/\1/p' /etc/pcloud/smb.json | head -n1)"
+  echo "+ pcloud-install-smb.sh --name ${SMB_SHARE:-DEV_Backup_Studio} --execute" >>"$LOG"
+  if bash "$SETUP/pcloud-install-smb.sh" --name "${SMB_SHARE:-DEV_Backup_Studio}" --execute >>"$LOG" 2>&1 </dev/null; then
+    ok "Carpeta de red actualizada"
+  else
+    warn "La carpeta de red no se pudo actualizar (sigue como estaba). Con el disco conectado: sudo bash $SETUP/pcloud-install-smb.sh --execute"
+  fi
+fi
+
 # ── 10. Acceso remoto ─────────────────────────────────────────────────────────────────────────
 
 step "Acceso desde fuera de casa (opcional)"
@@ -499,9 +526,16 @@ if [ "$TAILSCALE" = yes ]; then
   echo "+ pcloud-install-tailscale.sh --execute" >>"$LOG"
   info "Abre el enlace que aparecerá para autorizar este equipo en tu cuenta de Tailscale"
   info "(en su consola, activa también MagicDNS y «HTTPS Certificates»)."
-  bash "$SETUP/pcloud-install-tailscale.sh" --execute 2>&1 | tee -a "$LOG" \
+  TS_EXIT=0
+  bash "$SETUP/pcloud-install-tailscale.sh" --execute 2>&1 </dev/null | tee -a "$LOG" \
     | grep --line-buffered -E 'https://login\.tailscale\.com|^[[:space:]]*[0-9]+\.[0-9]+|Esperando|Desde Internet|sin autorizar|pcloud-install-caddy' \
-    | sed -u 's/^/  /' || true
+    | sed -u 's/^/  /' || TS_EXIT="${PIPESTATUS[0]}"
+  if [ "$TS_EXIT" -ne 0 ]; then
+    warn "Tailscale no se pudo instalar (detalles en $LOG). La nube funciona en casa; repite: sudo bash $SETUP/pcloud-install-tailscale.sh --execute"
+  else
+    # En el paso 6 aún no había Tailscale: falta el nodo aparte de los enlaces para compartir.
+    run "preparar el nodo de los enlaces para compartir" bash "$SETUP/pcloud-install-share.sh" --execute
+  fi
 else
   info "Omitido. Se puede activar más tarde: sudo bash $SETUP/pcloud-install-tailscale.sh --execute"
 fi
@@ -532,3 +566,5 @@ if [ "$DISK_OK" -eq 0 ]; then
 fi
 printf '\n  %sImportante:%s esto no es una copia de seguridad. Guarda otra copia de lo que te importe.\n' "$B" "$N"
 printf '  %sActualizar: vuelve a ejecutar el mismo comando. Registro: %s · Guía: docs/OPERATIONS.md%s\n\n' "$DIM" "$LOG" "$N"
+exit 0
+}

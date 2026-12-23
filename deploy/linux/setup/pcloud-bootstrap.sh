@@ -51,6 +51,23 @@ ensure_dir() {
   fi
 }
 
+# Carpetas dentro de /var/lib/pcloud: las crea y ajusta el propio pcloud. Como root, un enlace que
+# pusiera ahí el servicio (si alguien lo comprometiera) serviría para cambiar otra ruta del sistema.
+ensure_service_dir() {
+  local path="$1"
+  if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+    echo "ABORTADO: $path existe y no es un directorio real" >&2
+    exit 3
+  elif [ ! -d "$path" ]; then
+    add runuser -u pcloud -- mkdir -m 0700 "$path"
+  elif [ "$(stat -c '%U:%G' "$path")" != pcloud:pcloud ]; then
+    add chown -h pcloud:pcloud "$path"
+    add runuser -u pcloud -- chmod 0700 "$path"
+  elif [ "$(stat -c '%a' "$path")" != 700 ]; then
+    add runuser -u pcloud -- chmod 0700 "$path"
+  fi
+}
+
 ensure_dir /etc/pcloud root pcloud 0750
 if [ ! -e /etc/pcloud/config.yaml ]; then
   [ -r "$TEMPLATE" ] || { echo "No se encuentra la plantilla de configuración: $TEMPLATE" >&2; exit 64; }
@@ -58,7 +75,7 @@ if [ ! -e /etc/pcloud/config.yaml ]; then
 fi
 ensure_dir /var/lib/pcloud pcloud pcloud 0700
 for sub in database secrets locks snapshots-db; do
-  ensure_dir "/var/lib/pcloud/$sub" pcloud pcloud 0700
+  ensure_service_dir "/var/lib/pcloud/$sub"
 done
 ensure_dir /opt/pcloud root root 0755
 ensure_dir /opt/pcloud/releases root root 0755

@@ -101,7 +101,9 @@ do_on() {  # do_on ID
   fi
   dns="$(dns_name)"
   [[ "$dns" =~ ^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$ ]] || { reply "$id" error HTTPS_DISABLED; return; }
-  [ -S "$SOCKET" ] || { reply "$id" error GUEST_DOWN; return; }
+  # El directorio es de pcloud: un enlace a otro socket del sistema no se publica. (Lo que de verdad lo
+  # impide es que el nodo dedicado no ve /run ni /var/lib: pcloud-share-tailscaled.service.)
+  if [ -L "$SOCKET" ] || [ ! -S "$SOCKET" ]; then reply "$id" error GUEST_DOWN; return; fi
   if funnel_on "$dns"; then reply "$id" ok ON "https://$dns"; return; fi
   # Si Funnel no está permitido en la cuenta, la orden imprime un enlace y espera: se corta a los 20 s.
   out="$(timeout 20 tailscale --socket="$TS_SOCK" funnel --bg --yes --https=443 "unix:$SOCKET" 2>&1)"
@@ -142,6 +144,14 @@ for file in "$INBOX"/*.req; do
     *) reply "$name" error INVALID_REQUEST ;;
   esac
 done
+
+# systemd relanza este agente mientras quede algo en el buzón. Lo que no es una petición se retira;
+# si no se puede (p. ej. una carpeta), se espera un poco para no repetir sin descanso.
+find "$INBOX" -mindepth 1 -maxdepth 1 ! -type d ! -name '*.req' -mmin +1 -exec rm -f -- {} + 2>/dev/null || true
+if [ -n "$(find "$INBOX" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)" ]; then
+  log "hay una carpeta en el buzón: no es una petición y no se toca"
+  sleep 10
+fi
 
 find "$OUTBOX" -maxdepth 1 -type f -name '*.json' -mmin +10 -exec rm -f -- {} + 2>/dev/null || true
 exit 0

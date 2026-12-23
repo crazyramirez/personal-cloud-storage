@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # pcloud-deploy-release.sh — Instala, activa y revierte releases de la aplicación en /opt/pcloud.
 #
-# No toca el HDD, /srv/pcloud, /etc/pcloud ni /var/lib/pcloud.
+# No toca el HDD, /srv/pcloud ni /etc/pcloud. En /var/lib/pcloud, solo la base de datos y solo al volver
+# a una release que no admite su esquema (se conserva la actual al lado).
 #
 #   install  Verifica el manifiesto SHA-256 del paquete, lo extrae en un directorio temporal,
 #            instala dependencias de producción (pnpm, sin scripts de instalación), ejecuta los
@@ -9,16 +10,21 @@
 #            con un cambio atómico del enlace /opt/pcloud/current. Si algo falla, la release
 #            activa no cambia. Conserva las --keep releases más recientes (por defecto 5).
 #            Si pcloud.service está instalado, lo reinicia y comprueba que la API responde CON
-#            la release nueva; si no responde, vuelve sola a la release anterior.
+#            la release nueva; si no responde, vuelve sola a la release anterior (y, si la nueva
+#            llegó a migrar la base de datos, a la copia que se guardó antes de migrarla).
 #   rollback Activa la release anterior a la actual (y reinicia el servicio).
 #   activate Activa una release concreta ya instalada (p. ej. volver adelante tras un rollback).
 #   status   Muestra la release activa y las disponibles.
 #
 # Uso:
 #   sudo bash pcloud-deploy-release.sh install /tmp/pcloud-AAAAMMDDTHHMMSSZ.tar.gz [--keep 5] [--skip-tests]
-#   sudo bash pcloud-deploy-release.sh rollback
-#   sudo bash pcloud-deploy-release.sh activate pcloud-AAAAMMDDTHHMMSSZ
+#   sudo bash pcloud-deploy-release.sh rollback [--restore-db]
+#   sudo bash pcloud-deploy-release.sh activate pcloud-AAAAMMDDTHHMMSSZ [--restore-db]
 #   bash pcloud-deploy-release.sh status
+#
+# --restore-db: si la release a la que se vuelve no admite la base de datos actual (esquema más
+# nuevo), usar la copia de antes de migrarla. Se pierde lo cambiado después en cuentas, enlaces y
+# ajustes (los archivos no); la base actual se conserva al lado.
 #
 # Los paquetes se crean en el ordenador de desarrollo con deploy/dev/pack-release.sh.
 
@@ -32,6 +38,7 @@ WRAPPER=/usr/local/bin/pcloud-volume-status
 SERVICE=pcloud.service
 UNIT=/etc/systemd/system/pcloud.service
 NODE=/usr/local/bin/node
+SMB_RECENT=pcloud-smb-recent.service
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 require_root() { [ "$(id -u)" -eq 0 ] || die "requiere root"; }
@@ -54,6 +61,49 @@ activate() {
   echo "Release activa: $name"
 }
 
+# Comprueba (o, con --execute, prepara) la base de datos para volver de la release FROM a la release
+# TO. Salida: la de db-rollback.ts (0 lista, 3 hay que restaurar la copia, otra = imposible).
+database_for() {  # database_for FROM TO [--execute]
+  local tool="$RELEASES/$1/apps/server/src/cli/db-rollback.ts" target="$RELEASES/$2"
+  shift 2
+  if [ ! -f "$tool" ] || [ ! -f "$target/apps/server/src/db/migrations.ts" ]; then return 0; fi
+  runuser -u pcloud -- "$NODE" "$tool" --config /etc/pcloud/config.yaml --release "$target" "$@"
+}
+
+# Los dos servicios que tienen abierta la base de datos.
+stop_services() { systemctl stop "$SMB_RECENT" "$SERVICE" 2>/dev/null || true; }
+
+# Cambio a mano (rollback, activate) de la release activa a NAME.
+switch_to() {  # switch_to NAME RESTORE_DB
+  local name="$1" restore="$2" active rc=0
+  [[ "$name" =~ $NAME_RE ]] && [ -d "$RELEASES/$name" ] || die "release inválida: $name"
+  active="$(current_name)"
+  if [ -n "$active" ] && [ "$active" != "$name" ]; then
+    database_for "$active" "$name" || rc=$?
+    if [ "$rc" -eq 3 ]; then
+      [ "$restore" -eq 1 ] || die "no se cambia nada: para volver también a esa copia de la base de datos, repite con --restore-db"
+      stop_services
+      database_for "$active" "$name" --execute || die "no se pudo restaurar la base de datos: sigue activa $active (systemctl start $SERVICE)"
+    elif [ "$rc" -ne 0 ]; then
+      die "$name no puede usar la base de datos actual: no se cambia nada"
+    fi
+  fi
+  activate "$name"
+  install_wrapper
+  restart_and_check "$name" || die "el servicio no responde con la release $name: journalctl -u $SERVICE -n 50"
+}
+
+# Cada release arranca con su propia unidad: la nueva puede necesitar permisos que la vieja no daba.
+sync_unit() {
+  local source="$CURRENT/deploy/linux/systemd/$SERVICE"
+  if [ ! -f "$source" ] || cmp -s "$source" "$UNIT"; then return 0; fi
+  cp -p "$UNIT" "$UNIT.anterior"
+  install -o root -g root -m 0644 "$source" "$UNIT.nueva"
+  mv -f "$UNIT.nueva" "$UNIT"
+  systemctl daemon-reload
+  echo "Actualizada $UNIT"
+}
+
 # Reinicia el servicio (si está instalado y en uso) y espera a que la API responda con la release
 # indicada. Devuelve 1 si no responde. Sin servicio instalado no hace nada.
 restart_and_check() {
@@ -71,15 +121,14 @@ restart_and_check() {
     systemctl stop "$SERVICE" || true
     return 0
   fi
-  if ! cmp -s "$CURRENT/deploy/linux/systemd/$SERVICE" "$UNIT"; then
-    echo "AVISO: la unidad instalada difiere de la de esta release: ejecuta pcloud-install-service.sh --execute"
-  fi
+  sync_unit
   systemctl restart "$SERVICE" || return 1
   for _ in $(seq 1 30); do
-    if runuser -u pcloud -- "$NODE" "$CURRENT/apps/server/src/cli/health.ts"         --config /etc/pcloud/config.yaml --expect-release "$expected" >/dev/null 2>&1; then
+    if runuser -u pcloud -- "$NODE" "$CURRENT/apps/server/src/cli/health.ts" \
+        --config /etc/pcloud/config.yaml --expect-release "$expected" >/dev/null 2>&1; then
       echo "Servicio en marcha con la release $expected"
       # Recientes de la carpeta de red (ADR-0024): si está en marcha, pasa a la release nueva.
-      systemctl try-restart pcloud-smb-recent.service 2>/dev/null || true
+      if systemctl is-enabled --quiet "$SMB_RECENT" 2>/dev/null; then systemctl restart "$SMB_RECENT" || true; fi
       return 0
     fi
     sleep 1
@@ -153,7 +202,9 @@ cmd_install() {
   trap 'rm -rf -- "${STAGING:?}"' EXIT  # pcloud-lint: allow-rm (directorio temporal propio)
   tar -xzf "$tarball" -C "$STAGING" --no-same-owner --no-same-permissions
   (cd "$STAGING" && sha256sum --quiet --strict -c manifest.sha256) || die "el manifiesto SHA-256 no coincide"
-  for required in package.json pnpm-lock.yaml release.json apps/server/src/cli/volume-status.ts       apps/server/src/main.ts apps/server/src/cli/health.ts deploy/linux/systemd/pcloud.service       apps/web/.output/public/index.html apps/web/.output/public/200.html; do
+  for required in package.json pnpm-lock.yaml release.json apps/server/src/cli/volume-status.ts \
+      apps/server/src/main.ts apps/server/src/cli/health.ts deploy/linux/systemd/pcloud.service \
+      apps/web/.output/public/index.html apps/web/.output/public/200.html; do
     [ -f "$STAGING/$required" ] || die "falta $required en el paquete"
   done
 
@@ -181,6 +232,8 @@ cmd_install() {
     journalctl -u "$SERVICE" -n 25 --no-pager >&2 || true
     if [ -n "$previous" ] && [ "$previous" != "$name" ]; then
       echo "Volviendo a la release anterior ($previous)..." >&2
+      stop_services
+      database_for "$name" "$previous" --execute >&2 || echo "ERROR: la base de datos no se pudo dejar como estaba" >&2
       activate "$previous"
       restart_and_check "$previous" || echo "ERROR: tampoco responde con $previous: revisar a mano" >&2
       die "la release $name queda instalada pero NO activa"
@@ -192,7 +245,8 @@ cmd_install() {
 
 cmd_rollback() {
   require_root
-  local active previous="" name
+  local active previous="" name restore=0
+  if [ "${1:-}" = --restore-db ]; then restore=1; fi
   active="$(current_name)"
   [ -n "$active" ] || die "no hay ninguna release activa"
   while IFS= read -r name; do
@@ -200,8 +254,7 @@ cmd_rollback() {
     previous="$name"
   done < <(list_releases)
   [ -n "$previous" ] || die "no hay ninguna release anterior a $active"
-  activate "$previous"
-  restart_and_check "$previous" || die "el servicio no responde con la release $previous: journalctl -u $SERVICE -n 50"
+  switch_to "$previous" "$restore"
 }
 
 cmd_status() {
@@ -221,13 +274,11 @@ ACTION="${1:-}"
 [ $# -gt 0 ] && shift
 case "$ACTION" in
   install) cmd_install "$@" ;;
-  rollback) cmd_rollback ;;
+  rollback) cmd_rollback "$@" ;;
   activate)
     require_root
-    activate "${1:-}"
-    install_wrapper
-    restart_and_check "${1:-}" || die "el servicio no responde con la release ${1:-}: journalctl -u $SERVICE -n 50"
+    if [ "${2:-}" = --restore-db ]; then switch_to "${1:-}" 1; else switch_to "${1:-}" 0; fi
     ;;
   status) cmd_status ;;
-  *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 64 ;;
+  *) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 64 ;;
 esac

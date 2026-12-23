@@ -69,7 +69,8 @@ echo "Plan:"
 printf '  %s\n' "${PLAN[@]}"
 [ "$EXECUTE" -eq 1 ] || { echo "DRY-RUN: no se ha cambiado nada. Repite con --execute."; exit 0; }
 
-install -d -o pcloud -g pcloud -m 0700 "$STATE" "$STATE/inbox"
+# Como pcloud, nunca como root: /var/lib/pcloud es suyo, y root seguiría un enlace que pusiera ahí.
+runuser -u pcloud -- sh -c 'umask 077; mkdir -p -- "$1"' _ "$STATE/inbox"
 if [ "$CHANGED" -eq 1 ]; then
   for unit in "${UNITS[@]}"; do
     install -o root -g root -m 0644 "$CURRENT/deploy/linux/systemd/$unit" "/etc/systemd/system/$unit.nueva"

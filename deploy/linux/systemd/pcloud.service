@@ -44,6 +44,7 @@ AmbientCapabilities=
 # después de arrancar. Con full, /usr /boot /etc quedan de solo lectura y los montajes y
 # desmontajes del anfitrión se propagan al servicio (propagación "slave").
 ProtectSystem=full
+ReadOnlyPaths=/opt/pcloud
 ProtectHome=yes
 PrivateTmp=yes
 # PrivateDevices=no: el StorageGuardian necesita ver /dev/disk/by-uuid para saber si el disco

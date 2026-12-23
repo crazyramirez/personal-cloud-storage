@@ -98,11 +98,16 @@ cmd_apply() {
     if [ -n "$backup" ]; then mv -f "$backup" "$CONF"; else rm -f "$CONF"; fi
     die "sshd -t rechaza la configuración; se ha restaurado la anterior"
   fi
-  [ -n "$backup" ] && rm -f "$backup"
+  # Si ya había una configuración nuestra confirmada, la reversión vuelve a ella (no a la de la imagen).
+  local undo="rm -f '$CONF'"
+  if [ -n "$backup" ]; then
+    mv -f "$backup" "$CONF.anterior"
+    undo="mv -f '$CONF.anterior' '$CONF'"
+  fi
 
   cancel_rollback
   systemd-run --quiet --unit="$TIMER" --on-active="${ROLLBACK_AFTER}s" --collect \
-    /bin/sh -c "rm -f '$CONF' && systemctl reload ssh"
+    /bin/sh -c "$undo && systemctl reload ssh"
   systemctl reload ssh
   echo "Aplicado. Configuración efectiva:"; effective
   echo "AHORA: abre una sesión NUEVA con la clave y ejecuta 'sudo bash $0 confirm' antes de ${ROLLBACK_AFTER}s."

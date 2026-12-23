@@ -179,7 +179,9 @@ printf '  %s\n' "${PLAN[@]}"
 [ "$EXECUTE" -eq 1 ] || { echo "DRY-RUN: no se ha cambiado nada. Repite con --execute."; exit 0; }
 
 # ── Aplicar ──────────────────────────────────────────────────────────────────────────────────
+FRESH=0
 if ! command -v smbd >/dev/null; then
+  FRESH=1
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -q
   apt-get install -y --no-install-recommends samba
@@ -236,7 +238,11 @@ if [ -d "$(dirname "$AVAHI")" ] && [ "$(cat "$AVAHI" 2>/dev/null)" != "$AVAHI_XM
 fi
 
 systemctl enable smbd >/dev/null 2>&1
-if systemctl is-active --quiet smbd; then
+if [ "$FRESH" -eq 1 ]; then
+  # El paquete lo arranca con su configuración (que también abre el puerto 139) y los puertos solo se
+  # eligen al arrancar. Recién instalado no puede haber ninguna copia en curso.
+  systemctl restart smbd
+elif systemctl is-active --quiet smbd; then
   # Recargar en vez de reiniciar: no corta las conexiones abiertas (una copia en curso sigue).
   # Las conexiones nuevas a la carpeta usan ya la configuración nueva.
   systemctl reload smbd

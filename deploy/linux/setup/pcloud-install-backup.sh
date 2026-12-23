@@ -68,7 +68,8 @@ echo "Plan:"
 printf '  %s\n' "${PLAN[@]}"
 [ "$EXECUTE" -eq 1 ] || { echo "DRY-RUN: no se ha cambiado nada. Repite con --execute."; exit 0; }
 
-install -d -o pcloud -g pcloud -m 0700 "$STATE" "$STATE/inbox"
+# Como pcloud, nunca como root: /var/lib/pcloud es suyo, y root seguiría un enlace que pusiera ahí.
+runuser -u pcloud -- sh -c 'umask 077; mkdir -p -- "$1"' _ "$STATE/inbox"
 if [ "$GUARD_NEEDED" -eq 1 ]; then bash "$GUARD" apply --execute --mountpoint "$MP"; fi
 if [ "$CHANGED" -eq 1 ]; then
   for unit in "${UNITS[@]}"; do

@@ -27,9 +27,31 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
+# Este nodo publica en Internet lo que haya en guest.sock, y ese directorio es de pcloud.service: si
+# alguien lo comprometiera, podría cambiarlo por un enlace al socket de otro servicio (Tailscale,
+# D-Bus…). Por eso aquí /run y /var/lib están vacíos salvo lo imprescindible.
+TemporaryFileSystem=/run:ro /var/lib:ro
+BindPaths=/run/pcloud-share-ts /var/lib/pcloud-share-ts
+BindReadOnlyPaths=/var/lib/pcloud/share-agent
+# Configuración DNS del sistema (/etc/resolv.conf puede ser un enlace aquí).
+BindReadOnlyPaths=-/run/systemd/resolve -/run/NetworkManager -/run/resolvconf
+# Solo necesita abrir el socket de pcloud: la red va en espacio de usuario.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+PrivateDevices=yes
+ProtectClock=yes
 ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

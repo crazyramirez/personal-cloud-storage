@@ -70,6 +70,12 @@ if [ -d "$INBOX" ]; then
   done
   shopt -u nullglob
 fi
+# systemd relanza el agente mientras quede algo en el buzón: si es una carpeta (no es una petición y
+# no se toca), se espera un poco para no repetir sin descanso.
+if [ "$DRY" -eq 0 ] && [ -n "$(find "$INBOX" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)" ]; then
+  log "hay una carpeta en el buzón: no es una petición y no se toca"
+  sleep 10
+fi
 [ "$PENDING" -eq 1 ] || [ "$DRY" -eq 1 ] || exit 0
 
 # 1. ¿Hace falta?

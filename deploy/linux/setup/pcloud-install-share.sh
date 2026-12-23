@@ -83,7 +83,8 @@ echo "Plan:"
 printf '  %s\n' "${PLAN[@]}"
 [ "$EXECUTE" -eq 1 ] || { echo "DRY-RUN: no se ha cambiado nada. Repite con --execute."; exit 0; }
 
-install -d -o pcloud -g pcloud -m 0700 "$STATE" "$STATE/inbox"
+# Como pcloud, nunca como root: /var/lib/pcloud es suyo, y root seguiría un enlace que pusiera ahí.
+runuser -u pcloud -- sh -c 'umask 077; mkdir -p -- "$1"' _ "$STATE/inbox"
 if [ "$CHANGED" -eq 1 ]; then
   for unit in "${INSTALL_UNITS[@]}"; do
     install -o root -g root -m 0644 "$CURRENT/deploy/linux/systemd/$unit" "/etc/systemd/system/$unit.nueva"
@@ -93,6 +94,7 @@ if [ "$CHANGED" -eq 1 ]; then
 fi
 systemctl enable --now pcloud-share-agent.path
 if [ "$HAS_TS" -eq 1 ]; then
+  # El nodo solo ve el directorio del socket que exista al arrancar (BindReadOnlyPaths).
   systemctl enable "$NODE_UNIT"
   if [ "$CHANGED" -eq 1 ]; then systemctl restart "$NODE_UNIT"; else systemctl start "$NODE_UNIT"; fi
 fi

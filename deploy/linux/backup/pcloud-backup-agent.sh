@@ -49,26 +49,36 @@ main_uuid() {
   sed -nE "s/^[[:space:]]*expected_fs_uuid:[[:space:]]*[\"']?([0-9A-Fa-f-]{9,36})[\"']?([[:space:]].*)?\$/\1/p" "$CONFIG" 2>/dev/null | head -n1
 }
 
-# Disco físico (sin número de partición) que contiene un dispositivo de bloques.
-parent_disk() {
-  local pk
-  pk="$(lsblk -no PKNAME "$1" 2>/dev/null | head -n1)"
-  if [ -n "$pk" ]; then echo "/dev/$pk"; else echo "$1"; fi
+# Discos físicos que hay debajo de un dispositivo de bloques, uno por línea. -s sube por LVM, LUKS y
+# RAID hasta el disco: mirar solo el padre directo no reconocería un sistema cifrado o en LVM.
+disks_under() { lsblk -nsrpo NAME,TYPE -- "$1" 2>/dev/null | awk '$2 == "disk" { print $1 }' | sort -u; }
+
+# Discos del sistema (-v: sin el «[/subvolumen]» de btrfs).
+system_disks() {
+  local mountpoint source
+  for mountpoint in / /usr /var /home /boot /boot/firmware /boot/efi; do
+    source="$(findmnt -nvro SOURCE --mountpoint "$mountpoint" 2>/dev/null | head -n1)"
+    case "$source" in /dev/*) disks_under "$source" ;; esac
+  done | sort -u
 }
+
+# ¿El disco de copia está montado en solo lectura? (Sin tubería a grep -q: con pipefail, un SIGPIPE
+# haría pasar un sí por un no.)
+mounted_ro() { grep -qx ro <<<"$(findmnt -rn -o OPTIONS --mountpoint "$MP" | tr ',' '\n')"; }
 
 mounted_source() { findmnt -rn -o SOURCE --mountpoint "$MP" 2>/dev/null | head -n1; }
 
 do_mount() {  # do_mount ID UUID
-  local id="$1" uuid="$2" dev fs main root_src root_disk current opts
+  local id="$1" uuid="$2" dev fs main system current opts
   main="$(main_uuid)"
   if [ -n "$main" ] && [ "${uuid,,}" = "${main,,}" ]; then reply "$id" error REFUSED_DATA_DISK; return; fi
   dev="$(readlink -f "/dev/disk/by-uuid/$uuid" 2>/dev/null || true)"
   if [ -z "$dev" ] || [ ! -b "$dev" ]; then reply "$id" error NOT_FOUND; return; fi
   case "$dev" in /dev/sd[a-z]*|/dev/nvme*|/dev/loop[0-9]*) ;; *) reply "$id" error REFUSED_DEVICE; return ;; esac
-  root_src="$(findmnt -rn -o SOURCE / 2>/dev/null | head -n1)"
-  root_disk="$(parent_disk "$root_src")"
-  if [ "$(parent_disk "$dev")" = "$root_disk" ]; then reply "$id" error REFUSED_SYSTEM_DISK; return; fi
-  if findmnt -rn -o SOURCE | grep -qx "$dev"; then
+  # Sin saber cuál es el disco del sistema no se monta nada.
+  system="$(system_disks)"
+  if [ -z "$system" ] || grep -qxFf <(disks_under "$dev") <<<"$system"; then reply "$id" error REFUSED_SYSTEM_DISK; return; fi
+  if grep -qxF "$dev" <<<"$(findmnt -rn -o SOURCE)"; then
     # Ya montado en otro sitio (p. ej. el disco de datos o un montaje manual): no se toca.
     if [ "$(mounted_source)" != "$dev" ]; then reply "$id" error BUSY_ELSEWHERE; return; fi
   fi
@@ -85,7 +95,7 @@ do_mount() {  # do_mount ID UUID
   if [ -n "$current" ]; then
     if [ "$current" = "$dev" ]; then
       # Ya montado: si quedó en solo lectura por errores, se informa (no se repara).
-      if findmnt -rn -o OPTIONS --mountpoint "$MP" | tr ',' '\n' | grep -qx ro; then reply "$id" error READ_ONLY; else reply "$id" ok MOUNTED; fi
+      if mounted_ro; then reply "$id" error READ_ONLY; else reply "$id" ok MOUNTED; fi
       return
     fi
     # Montaje obsoleto de otro disco (desconectado sin expulsar): se suelta antes.
@@ -93,7 +103,7 @@ do_mount() {  # do_mount ID UUID
   fi
   if ! timeout 90 mount -t "$fs" -o "$opts" "$dev" "$MP" 2>/dev/null; then reply "$id" error MOUNT_FAILED; return; fi
   if [ "$(mounted_source)" != "$dev" ]; then reply "$id" error MOUNT_FAILED; return; fi
-  if findmnt -rn -o OPTIONS --mountpoint "$MP" | tr ',' '\n' | grep -qx ro; then reply "$id" error READ_ONLY; return; fi
+  if mounted_ro; then reply "$id" error READ_ONLY; return; fi
   reply "$id" ok MOUNTED
 }
 
@@ -127,6 +137,14 @@ for file in "$INBOX"/*.req; do
     reply "$name" error INVALID_REQUEST
   fi
 done
+
+# systemd relanza este agente mientras quede algo en el buzón. Lo que no es una petición se retira;
+# si no se puede (p. ej. una carpeta), se espera un poco para no repetir sin descanso.
+find "$INBOX" -mindepth 1 -maxdepth 1 ! -type d ! -name '*.req' -mmin +1 -exec rm -f -- {} + 2>/dev/null || true
+if [ -n "$(find "$INBOX" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)" ]; then
+  log "hay una carpeta en el buzón: no es una petición y no se toca"
+  sleep 10
+fi
 
 # Respuestas que nadie recogió (más de 10 min): fuera.
 find "$OUTBOX" -maxdepth 1 -type f -name '*.json' -mmin +10 -exec rm -f -- {} + 2>/dev/null || true

@@ -24,5 +24,10 @@ TimeoutStartSec=5h
 # Si se apaga el equipo durante una reparación, se espera a que termine antes de cortar.
 TimeoutStopSec=30min
 NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any

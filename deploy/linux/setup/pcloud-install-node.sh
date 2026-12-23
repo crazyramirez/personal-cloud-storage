@@ -3,7 +3,7 @@
 #
 # No toca discos de datos ni montajes. Descarga el tarball oficial de nodejs.org
 # para la arquitectura del sistema (arm64 o x64),
-# verifica su SHA-256 contra SHASUMS256.txt (HTTPS) y lo extrae en /opt/nodejs/<versión>.
+# verifica su SHA-256 (fijado aquí para la versión por defecto; con --node, contra SHASUMS256.txt) y lo extrae en /opt/nodejs/<versión>.
 # Las versiones anteriores se conservan; para volver atrás basta con reapuntar el enlace
 # /opt/nodejs/current. Reejecutarlo es idempotente.
 #
@@ -31,6 +31,13 @@ case "$(dpkg --print-architecture)" in
 esac
 
 DIST="node-${NODE_VERSION}-linux-${NODE_ARCH}"
+# Sumas de la versión por defecto: no dependen de lo que diga el servidor de descarga. Al cambiar
+# NODE_VERSION hay que cambiarlas (https://nodejs.org/dist/<versión>/SHASUMS256.txt).
+case "$DIST" in
+  node-v26.13.1-linux-arm64) EXPECTED=89e1853138db51e8b82d3e98ba9c0d3f2956a28e5e55ea1b7e12d25aae92d5dd ;;
+  node-v26.13.1-linux-x64) EXPECTED=5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864 ;;
+  *) EXPECTED="" ;;
+esac
 TARGET="/opt/nodejs/${DIST}"
 WORK="$(mktemp -d)"
 trap 'rm -rf -- "${WORK:?}"' EXIT  # pcloud-lint: allow-rm (directorio temporal propio de mktemp)
@@ -38,8 +45,11 @@ trap 'rm -rf -- "${WORK:?}"' EXIT  # pcloud-lint: allow-rm (directorio temporal 
 if [ ! -x "$TARGET/bin/node" ]; then
   echo "Descargando ${DIST}..."
   curl -fsSL --proto '=https' -o "$WORK/${DIST}.tar.xz" "https://nodejs.org/dist/${NODE_VERSION}/${DIST}.tar.xz"
-  curl -fsSL --proto '=https' -o "$WORK/SHASUMS256.txt" "https://nodejs.org/dist/${NODE_VERSION}/SHASUMS256.txt"
-  (cd "$WORK" && grep " ${DIST}.tar.xz\$" SHASUMS256.txt | sha256sum -c -)
+  if [ -z "$EXPECTED" ]; then
+    curl -fsSL --proto '=https' -o "$WORK/SHASUMS256.txt" "https://nodejs.org/dist/${NODE_VERSION}/SHASUMS256.txt"
+    EXPECTED="$(awk -v name="${DIST}.tar.xz" '$2 == name { print $1 }' "$WORK/SHASUMS256.txt")"
+  fi
+  (cd "$WORK" && echo "$EXPECTED  ${DIST}.tar.xz" | sha256sum -c -)
   mkdir -p /opt/nodejs
   tar -xJf "$WORK/${DIST}.tar.xz" -C /opt/nodejs
   chown -R root:root "$TARGET"

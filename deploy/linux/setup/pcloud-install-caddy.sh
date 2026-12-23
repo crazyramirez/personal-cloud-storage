@@ -85,9 +85,17 @@ except Exception:
 names = [n for n in (d.get("CertDomains") or []) if n.endswith(".ts.net")]
 print(names[0] if names else "")' 2>/dev/null || true)"
   [[ "$TS_NAME" =~ ^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$ ]] || TS_NAME=""
+  # Tailscale parado o sin conexión en este momento: no quiere decir que ya no se use. Se conserva el
+  # nombre que ya se atendía; si no, actualizar con la VPN caída dejaría sin acceso desde fuera.
+  if [ -z "$TS_NAME" ] && ! grep -qE '"BackendState": *"Running"' <<<"$TS_JSON"; then
+    TS_NAME="$(sed -nE 's/^([a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net) \{$/\1/p' "$CADDYFILE" 2>/dev/null | head -n1)"
+    if [ -n "$TS_NAME" ]; then echo "Aviso: Tailscale no está conectado; se conserva $TS_NAME."; fi
+  fi
   if [ -n "$TS_NAME" ]; then
+    # HSTS solo aquí: con la CA propia, un navegador que aún no la tiene quedaría sin poder entrar.
     TS_BLOCK="# Tailscale: certificado válido de *.ts.net (lo emite tailscaled; TS_PERMIT_CERT_UID=caddy).
 $TS_NAME {
+	header Strict-Transport-Security \"max-age=31536000\"
 	import pcloud_app
 }"
   fi
