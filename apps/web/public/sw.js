@@ -41,7 +41,10 @@ function storeShell(response) {
 }
 
 async function storeShellNow(response) {
+  // Nunca otra cosa en lugar de la app: un portal cautivo o un proxy también contestan 200.
+  if (!(response.headers.get('content-type') ?? '').startsWith('text/html')) return;
   const html = await response.clone().text();
+  if (assetsOf(html).length === 0) return;
   const cache = await caches.open(CACHE);
   const listed = await buildAssets();
   const wanted = [...new Set([...(listed ?? []), ...assetsOf(html)])];

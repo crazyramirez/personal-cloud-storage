@@ -16,6 +16,7 @@ export const EXACT: Record<string, string> = {
   'Hay un bloque en curso: vuelve a intentarlo': 'A chunk is still uploading. Try again.',
   'La cuenta de propietario ya existe': 'The owner account already exists',
   'La subida ya no admite datos': 'This upload no longer accepts data',
+  'Para tu propia cuenta usa «Cambiar contraseña»': 'For your own account, use “Change password”',
   'No puedes eliminar tu propia cuenta': 'You can’t delete your own account',
   'No se pudo encontrar un nombre libre': 'Couldn’t find an available name',
   'Ya existe un elemento con ese nombre': 'An item with that name already exists',
@@ -107,6 +108,7 @@ export const EXACT: Record<string, string> = {
   'Usuario o contraseña incorrectos': 'Incorrect username or password',
   'El archivo está vacío': 'The file is empty',
   'El servidor no tiene LibreOffice instalado': 'LibreOffice isn’t installed on the server',
+  'La petición se canceló antes de empezar': 'The request was cancelled before it started',
   'El servidor no tiene ffmpeg instalado': 'ffmpeg isn’t installed on the server',
   'Este archivo no tiene audio ni vídeo reproducible': 'This file has no playable audio or video',
   'Falta la herramienta fio en el servidor (pcloud-install-packages.sh)':

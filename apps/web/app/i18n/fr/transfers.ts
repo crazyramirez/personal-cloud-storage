@@ -8,6 +8,8 @@ export default {
   close: 'Fermer les importations',
   pauseAll: 'Tout suspendre',
   resumeAll: 'Tout reprendre',
+  retryAll: 'Tout réessayer',
+  moreItems: 'Et {n} de plus en attente',
   globalProgress: 'Progression globale',
   summaryNone: 'Aucune importation en cours',
   summaryAllPaused: 'Tout est en pause',
@@ -37,5 +39,7 @@ export default {
   waitNetwork: 'Pas de connexion au serveur. Nouvelle tentative automatique.',
   waitTimeout: 'Le serveur met du temps à répondre. Nouvelle tentative automatique.',
   waitBusy: 'Le serveur est occupé. Nouvelle tentative automatique.',
+  waitSession: 'Votre session a expiré. L’importation reprendra d’elle-même quand vous vous reconnecterez.',
+  fileUnreadable: 'Ce fichier n’est plus lisible sur votre appareil : il a été déplacé, supprimé ou modifié. Ajoutez-le de nouveau.',
   unknownError: 'Erreur inconnue',
 } satisfies Translation<typeof source>;

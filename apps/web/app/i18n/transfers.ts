@@ -7,6 +7,8 @@ const es = {
   close: 'Cerrar subidas',
   pauseAll: 'Pausar todo',
   resumeAll: 'Reanudar todo',
+  retryAll: 'Reintentar todo',
+  moreItems: 'Y {n} más en cola',
   globalProgress: 'Progreso global',
   summaryNone: 'No hay subidas en curso',
   summaryAllPaused: 'Todo en pausa',
@@ -36,6 +38,8 @@ const es = {
   waitNetwork: 'Sin conexión con el servidor. Se reintentará automáticamente.',
   waitTimeout: 'El servidor tarda en responder. Se reintentará automáticamente.',
   waitBusy: 'El servidor está ocupado. Se reintentará automáticamente.',
+  waitSession: 'Tu sesión ha caducado. Continuará sola cuando vuelvas a entrar.',
+  fileUnreadable: 'Ya no se puede leer este archivo en tu dispositivo: se movió, se borró o cambió. Vuelve a añadirlo.',
   unknownError: 'Error desconocido',
 } satisfies MessageTable;
 
@@ -48,6 +52,8 @@ export default {
     close: 'Close uploads',
     pauseAll: 'Pause all',
     resumeAll: 'Resume all',
+    retryAll: 'Retry all',
+    moreItems: 'And {n} more in the queue',
     globalProgress: 'Overall progress',
     summaryNone: 'No uploads in progress',
     summaryAllPaused: 'All paused',
@@ -75,6 +81,8 @@ export default {
     waitNetwork: 'Can’t reach the server. Retrying automatically.',
     waitTimeout: 'The server is slow to respond. Retrying automatically.',
     waitBusy: 'The server is busy. Retrying automatically.',
+    waitSession: 'Your session has expired. The upload will continue when you sign in again.',
+    fileUnreadable: 'This file can no longer be read on your device: it was moved, deleted or changed. Add it again.',
     unknownError: 'Unknown error',
   } satisfies Record<keyof typeof es, Message>,
 };

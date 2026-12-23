@@ -21,32 +21,22 @@ onBeforeUnmount(() => {
 });
 const { dialog } = useDialogState();
 
-function settle(value: unknown): void {
-  const current = dialog.value;
-  dialog.value = null;
-  if (current === null) return;
-  (current.resolve as (result: unknown) => void)(value);
-}
-
 // Si cambia la página con un diálogo abierto, se cancela: nunca actúa sobre otra carpeta.
 const route = useRoute();
-watch(() => route.fullPath, () => {
-  const current = dialog.value;
-  if (current !== null) settle(current.kind === 'confirm' ? false : null);
-});
+watch(() => route.path, () => cancelDialogs());
 </script>
 
 <template>
   <ContextMenu />
 
-  <PromptDialog v-if="dialog?.kind === 'prompt'" :options="dialog.options" @done="settle" />
-  <ConfirmDialog v-else-if="dialog?.kind === 'confirm'" :options="dialog.options" @done="settle" />
-  <FolderPickerDialog v-else-if="dialog?.kind === 'folder'" :options="dialog.options" @done="settle" />
-  <ShareDialog v-else-if="dialog?.kind === 'share'" :options="dialog.options" @done="settle" />
+  <PromptDialog v-if="dialog?.kind === 'prompt'" :key="dialog.id" :options="dialog.options" @done="settleDialog" />
+  <ConfirmDialog v-else-if="dialog?.kind === 'confirm'" :key="dialog.id" :options="dialog.options" @done="settleDialog" />
+  <FolderPickerDialog v-else-if="dialog?.kind === 'folder'" :key="dialog.id" :options="dialog.options" @done="settleDialog" />
+  <ShareDialog v-else-if="dialog?.kind === 'share'" :key="dialog.id" :options="dialog.options" @done="settleDialog" />
 
   <div ref="stack" class="toasts" aria-live="polite" aria-atomic="false">
     <ZipDownloadCard v-for="item in downloads" :key="`zip-${item.key}`" :item="item" />
-    <div v-for="item in toasts" :key="item.id" class="toast" :class="`t-${item.tone}`" role="status">
+    <div v-for="item in toasts" :key="item.id" class="toast" :class="`t-${item.tone}`" :role="item.tone === 'danger' ? 'alert' : 'status'">
       <span v-if="item.busy" class="spinner" aria-hidden="true" />
       <AppIcon v-else :name="item.tone === 'ok' ? 'check' : item.tone === 'info' ? 'info' : 'alert'" :size="18" />
       <span class="msg">{{ item.message }}</span>
@@ -90,8 +80,9 @@ watch(() => route.fullPath, () => {
   }
 }
 
+/* Rojo fijo en los dos temas: el de texto del tema oscuro es claro y el blanco no se leería encima. */
 .t-danger {
-  background: var(--danger);
+  background: #b42318;
   color: #ffffff;
 }
 

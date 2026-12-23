@@ -319,4 +319,11 @@ legend {
     transform: rotate(360deg);
   }
 }
+
+/* iOS amplía la página al enfocar un campo con letra menor de 16 px. */
+@media (pointer: coarse) {
+  .linkbox .input {
+    font-size: 16px;
+  }
+}
 </style>

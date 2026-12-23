@@ -35,8 +35,16 @@ export function useSession() {
     needsOwner.value = false;
   }
 
+  /**
+   * Cierra la sesión EN EL SERVIDOR. Si no se puede, lanza y la sesión sigue abierta: la cookie no
+   * es accesible desde aquí, así que decir «has salido» sería mentira en un equipo compartido.
+   */
   async function logout(): Promise<void> {
-    await api('/auth/logout', { method: 'POST', handle401: false }).catch(() => undefined);
+    try {
+      await api('/auth/logout', { method: 'POST', handle401: false, timeoutMs: 10_000 });
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 401)) throw error;
+    }
     user.value = null;
   }
 

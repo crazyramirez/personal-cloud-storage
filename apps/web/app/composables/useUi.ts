@@ -20,12 +20,25 @@ export interface Toast {
 
 const toasts = ref<Toast[]>([]);
 let toastId = 0;
+/** Avisos a la vez como mucho; al pasarse se va el más antiguo que no sea un error ni un progreso. */
+const MAX_TOASTS = 3;
 
 export function toast(message: string, options: { tone?: Toast['tone']; action?: Toast['action']; timeoutMs?: number; busy?: boolean } = {}): number {
   const id = ++toastId;
-  // Solo se ve el último aviso: uno nuevo sustituye al anterior (no se apilan).
-  toasts.value = [{ id, message, tone: options.tone ?? 'info', action: options.action, busy: options.busy }];
-  const timeout = options.timeoutMs ?? (options.busy === true ? 0 : options.action !== undefined ? 8000 : 4500);
+  const tone = options.tone ?? 'info';
+  const isError = (item: Toast): boolean => item.tone === 'danger';
+  // Se apilan unos pocos: un «Guardado» no puede tapar el error de otra operación ni el progreso de
+  // una que sigue en marcha. El mismo aviso repetido no se duplica: sustituye al que ya estaba.
+  let list = toasts.value.filter((item) => item.busy === true || item.message !== message || item.tone !== tone);
+  list = [...list, { id, message, tone, action: options.action, busy: options.busy }];
+  while (list.length > MAX_TOASTS) {
+    const others = list.slice(0, -1);
+    const victim = others.find((item) => item.busy !== true && !isError(item)) ?? others.find((item) => item.busy !== true);
+    if (victim === undefined) break;
+    list = list.filter((item) => item !== victim);
+  }
+  toasts.value = list;
+  const timeout = options.timeoutMs ?? (options.busy === true ? 0 : options.action !== undefined || tone === 'danger' ? 8000 : 4500);
   if (timeout > 0) setTimeout(() => dismissToast(id), timeout);
   return id;
 }
@@ -59,6 +72,8 @@ export interface PromptOptions {
   submit?: (value: string) => Promise<void>;
   /** «password» para contraseñas (no se muestran ni se autocorrigen). */
   inputType?: 'text' | 'password';
+  /** Qué debe ofrecer el gestor de contraseñas: la guardada o crear una (por defecto, crear). */
+  autocomplete?: 'current-password' | 'new-password';
 }
 
 export interface ConfirmOptions {
@@ -66,6 +81,8 @@ export interface ConfirmOptions {
   message: string;
   confirm: string;
   danger?: boolean;
+  /** No depende de la página abierta (p. ej. la copia de seguridad): sigue ahí al cambiar de página. */
+  global?: boolean;
 }
 
 export interface PickFolderOptions {
@@ -83,37 +100,67 @@ export interface ShareOptions {
   kind: 'file' | 'dir';
 }
 
-type DialogState =
+type DialogState = { id: number } & (
   | { kind: 'prompt'; options: PromptOptions; resolve: (value: string | null) => void }
   | { kind: 'confirm'; options: ConfirmOptions; resolve: (value: boolean) => void }
   | { kind: 'folder'; options: PickFolderOptions; resolve: (value: string | null) => void }
-  | { kind: 'share'; options: ShareOptions; resolve: (value: null) => void };
+  | { kind: 'share'; options: ShareOptions; resolve: (value: null) => void }
+);
 
+/**
+ * Uno a la vez y por orden: el que llega con otro abierto (la copia de seguridad pregunta cuando se
+ * conecta un disco) espera su turno. Sustituirlo dejaría sin respuesta a quien abrió el primero y
+ * podría cambiar la pregunta justo bajo el dedo.
+ */
 const dialog = shallowRef<DialogState | null>(null);
+let waiting: DialogState[] = [];
+let dialogId = 0;
+
+function present(state: DialogState): void {
+  if (dialog.value === null) dialog.value = state;
+  else waiting.push(state);
+}
+
+/** Responde al diálogo abierto y pasa al siguiente. */
+export function settleDialog(value: unknown): void {
+  const current = dialog.value;
+  if (current === null) return;
+  dialog.value = waiting.shift() ?? null;
+  (current.resolve as (result: unknown) => void)(value);
+}
+
+/**
+ * Al cambiar de página se cancelan los diálogos que dependían de ella: nunca actúan sobre otra
+ * carpeta. Con `all` (sesión cerrada), también los globales.
+ */
+export function cancelDialogs(all = false): void {
+  const dismiss = (state: DialogState): void => (state.resolve as (result: unknown) => void)(state.kind === 'confirm' ? false : null);
+  const stays = (state: DialogState): boolean => !all && state.kind === 'confirm' && state.options.global === true;
+  const dropped = waiting.filter((state) => !stays(state));
+  waiting = waiting.filter(stays);
+  const current = dialog.value;
+  if (current !== null && !stays(current)) {
+    dialog.value = waiting.shift() ?? null;
+    dismiss(current);
+  }
+  dropped.forEach(dismiss);
+}
 
 export function promptDialog(options: PromptOptions): Promise<string | null> {
-  return new Promise((resolve) => {
-    dialog.value = { kind: 'prompt', options, resolve };
-  });
+  return new Promise((resolve) => present({ id: ++dialogId, kind: 'prompt', options, resolve }));
 }
 
 export function confirmDialog(options: ConfirmOptions): Promise<boolean> {
-  return new Promise((resolve) => {
-    dialog.value = { kind: 'confirm', options, resolve };
-  });
+  return new Promise((resolve) => present({ id: ++dialogId, kind: 'confirm', options, resolve }));
 }
 
 export function pickFolder(options: PickFolderOptions): Promise<string | null> {
-  return new Promise((resolve) => {
-    dialog.value = { kind: 'folder', options, resolve };
-  });
+  return new Promise((resolve) => present({ id: ++dialogId, kind: 'folder', options, resolve }));
 }
 
 /** Diálogo para crear un enlace de invitado (solo el propietario). */
 export function shareDialog(options: ShareOptions): Promise<null> {
-  return new Promise((resolve) => {
-    dialog.value = { kind: 'share', options, resolve };
-  });
+  return new Promise((resolve) => present({ id: ++dialogId, kind: 'share', options, resolve }));
 }
 
 export function useDialogState() {
@@ -232,6 +279,8 @@ export function useLongPress(onLong: (point: { x: number; y: number }) => void) 
   let timer: ReturnType<typeof setTimeout> | null = null;
   let start: { x: number; y: number } | null = null;
   let fired = false;
+  /** Cuándo se levantó el dedo de la última pulsación larga (0: sigue en la pantalla). */
+  let endedAt = 0;
   // Mientras hay un dedo en pantalla, el «contextmenu» nativo (Android lo emite al mantener
   // pulsado) se anula: el menú lo abre solo esta pulsación larga, una única vez.
   const swallowNative = (event: Event): void => {
@@ -251,6 +300,7 @@ export function useLongPress(onLong: (point: { x: number; y: number }) => void) 
       const touch = event.touches[0] as Touch;
       start = { x: touch.clientX, y: touch.clientY };
       fired = false;
+      endedAt = 0;
       clear();
       window.addEventListener('contextmenu', swallowNative, true);
       timer = setTimeout(() => {
@@ -263,6 +313,7 @@ export function useLongPress(onLong: (point: { x: number; y: number }) => void) 
     onTouchcancel(): void {
       clear();
       release();
+      endedAt = Date.now();
       if (fired) {
         holdingFinger = false;
         fingerReleasedAt = Date.now();
@@ -280,6 +331,7 @@ export function useLongPress(onLong: (point: { x: number; y: number }) => void) 
     onTouchend(event: TouchEvent): void {
       clear();
       release();
+      endedAt = Date.now();
       if (fired) {
         holdingFinger = false;
         fingerReleasedAt = Date.now();
@@ -287,7 +339,10 @@ export function useLongPress(onLong: (point: { x: number; y: number }) => void) 
       // Tras una pulsación larga, el «click» sintético no debe abrir el elemento.
       if (fired && event.cancelable) event.preventDefault();
     },
-    /** true si la última pulsación fue larga (para ignorar el clic que la sigue). */
-    wasLong: (): boolean => fired,
+    /**
+     * true si la última pulsación fue larga (para ignorar el clic que la sigue). Caduca enseguida:
+     * en un equipo con pantalla táctil y ratón, el siguiente clic del ratón ya no es de aquel dedo.
+     */
+    wasLong: (): boolean => fired && (endedAt === 0 || Date.now() - endedAt < 600),
   };
 }

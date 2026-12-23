@@ -8,6 +8,8 @@ export default {
   close: 'Chiudi caricamenti',
   pauseAll: 'Metti tutto in pausa',
   resumeAll: 'Riprendi tutto',
+  retryAll: 'Riprova tutto',
+  moreItems: 'E altri {n} in coda',
   globalProgress: 'Avanzamento complessivo',
   summaryNone: 'Nessun caricamento in corso',
   summaryAllPaused: 'Tutto in pausa',
@@ -37,5 +39,7 @@ export default {
   waitNetwork: 'Nessuna connessione con il server. Verrà ritentato automaticamente.',
   waitTimeout: 'Il server tarda a rispondere. Verrà ritentato automaticamente.',
   waitBusy: 'Il server è occupato. Verrà ritentato automaticamente.',
+  waitSession: 'La sessione è scaduta. Il caricamento riprenderà da solo quando accederai di nuovo.',
+  fileUnreadable: 'Questo file non è più leggibile sul tuo dispositivo: è stato spostato, eliminato o modificato. Aggiungilo di nuovo.',
   unknownError: 'Errore sconosciuto',
 } satisfies Translation<typeof source>;

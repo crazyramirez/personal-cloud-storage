@@ -2,7 +2,7 @@
  * Cableado global: sesión caducada → inicio de sesión; las subidas en espera continúan en cuanto
  * el disco vuelve; aviso antes de cerrar la pestaña con subidas en curso.
  */
-export default defineNuxtPlugin(() => {
+export default defineNuxtPlugin(async () => {
   const session = useSession();
   const storage = useStorage();
   const transfers = useTransfers();
@@ -11,16 +11,40 @@ export default defineNuxtPlugin(() => {
   onUnauthorized(() => {
     if (session.user.value === null) return;
     session.expire();
+    cancelDialogs(true);
     void router.push({ path: '/entrar', query: { volver: router.currentRoute.value.fullPath } });
   });
+
+  // Tras caducar la sesión, las subidas a medias siguen al volver a entrar. Si entra otra persona,
+  // se descartan: no son suyas ni irían a parar donde se eligió.
+  let lastUser: string | null = null;
+  watch(session.user, (now) => {
+    if (now === null) return;
+    if (lastUser !== null && lastUser !== now.username) {
+      transfers.cancelAll();
+      useFileClipboard().clipboard.value = null;
+    } else {
+      transfers.resumeWaiting();
+    }
+    lastUser = now.username;
+  }, { immediate: true });
 
   watch(storage.writable, (now, before) => {
     if (now && !before) transfers.resumeWaiting();
   });
 
   window.addEventListener('beforeunload', (event) => {
-    if (transfers.busy.value) event.preventDefault();
+    if (transfers.pending.value.length > 0) event.preventDefault();
   });
+
+  // Un archivo soltado fuera de la zona de subida haría que el navegador lo abriera en lugar de la app.
+  for (const type of ['dragover', 'drop'] as const) {
+    window.addEventListener(type, (event) => {
+      if (event.defaultPrevented || event.dataTransfer?.types.includes('Files') !== true) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'none';
+    });
+  }
 
   // Recursos de una versión anterior que ya no existen (tras desplegar): recarga única.
   window.addEventListener('vite:preloadError', (event) => {
@@ -54,14 +78,18 @@ export default defineNuxtPlugin(() => {
     report(reason instanceof Error ? reason.message : String(reason), reason instanceof Error ? reason.stack : undefined);
   });
 
-  // Sin zoom de página: pellizco (iOS «gesture*», multitáctil) y Ctrl+rueda / Ctrl+± en táctil.
-  // El visor de imágenes tiene su propio zoom y gestiona sus gestos.
+  // Instalada como app, sin zoom de página (como cualquier app); en el navegador, el pellizco sigue
+  // sirviendo para ampliar: hay quien lo necesita para leer. El visor de imágenes tiene su propio
+  // zoom y gestiona sus gestos en los dos casos.
+  const installed = matchMedia('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true;
   const insideViewer = (target: EventTarget | null): boolean => target instanceof Element && target.closest('.viewer') !== null;
   for (const type of ['gesturestart', 'gesturechange', 'gestureend']) {
-    document.addEventListener(type, (event) => event.preventDefault(), { passive: false });
+    document.addEventListener(type, (event) => {
+      if (installed || insideViewer(event.target)) event.preventDefault();
+    }, { passive: false });
   }
   document.addEventListener('touchmove', (event) => {
-    if (event.touches.length > 1 && !insideViewer(event.target)) event.preventDefault();
+    if (installed && event.touches.length > 1 && !insideViewer(event.target)) event.preventDefault();
   }, { passive: false });
 
   // Instalación como app y service worker (solo en contexto seguro: HTTPS de confianza).
@@ -70,4 +98,8 @@ export default defineNuxtPlugin(() => {
   if ('serviceWorker' in navigator && window.isSecureContext) {
     navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => undefined);
   }
+
+  // Al final (las funciones de Nuxt van antes del primer await): los textos en el idioma elegido
+  // antes de pintar nada. Si tarda (red muy lenta), se empieza en inglés y cambia al llegar.
+  await Promise.race([startLocale(), new Promise((resolve) => setTimeout(resolve, 3000))]);
 });

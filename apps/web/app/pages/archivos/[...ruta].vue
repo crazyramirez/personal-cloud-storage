@@ -27,6 +27,10 @@ const crumbs = computed(() => segments.value.map((name, index) => ({ name, to: e
 useHead({ title: () => `${folderName.value} · Personal Cloud` });
 
 const PAGE_SIZE = 500;
+/** Tope del servidor por petición. */
+const MAX_PAGE = 1000;
+/** Páginas que se piden como mucho buscando un elemento concreto («Abrir carpeta», lo recién subido). */
+const MAX_SEEK_PAGES = 20;
 const PREFS_KEY = 'pcloud.explorer.prefs';
 const entries = ref<FsEntry[]>([]);
 const total = ref(0);
@@ -188,18 +192,55 @@ function favMenuItem(list: readonly FsEntry[], separator = false): MenuItem {
 /** Cuántos favoritos hay en esta carpeta (contador del botón «Solo favoritos»). */
 const favoritesHere = computed(() => entries.value.filter(isFav).length);
 
-async function load(options: { keepSelection?: boolean; select?: string[] } = {}): Promise<void> {
+/** El orden lo aplica el servidor a TODA la carpeta: con más de una página, ordenar solo lo cargado engaña. */
+function listPage(limit: number, cursor: string | null): Promise<FsListResponse> {
+  return api<FsListResponse>('/fs/list', { query: { path: clientPath.value, limit, cursor, sort: sortKey.value, dir: sortDesc.value ? 'desc' : 'asc' } });
+}
+
+/** Une páginas sin repetir: entre una y otra puede haberse creado o borrado algo. */
+function joinPages(list: readonly FsEntry[], more: readonly FsEntry[]): FsEntry[] {
+  const names = new Set(list.map((entry) => entry.name));
+  return [...list, ...more.filter((entry) => !names.has(entry.name))];
+}
+
+/** Carpeta a la que corresponde la lista cargada (al cambiar de carpeta sigue la anterior un instante). */
+let listedPath: string | null = null;
+
+interface LoadOptions {
+  keepSelection?: boolean;
+  select?: string[];
+  /** Los tamaños de carpeta ya medidos siguen valiendo (reordenar, archivos recién subidos aquí). */
+  keepSizes?: boolean;
+  /** Toda la carpeta, no solo lo que ya se veía. */
+  all?: boolean;
+}
+
+async function load(options: LoadOptions = {}): Promise<void> {
   const current = ++requestId;
   if (entries.value.length === 0 && !pending.value && !listCache.has(clientPath.value)) loading.value = true;
   failure.value = null;
   try {
-    const limit = Math.min(1000, Math.max(PAGE_SIZE, entries.value.length));
-    const page = await api<FsListResponse>('/fs/list', { query: { path: clientPath.value, limit } });
+    // Al recargar se conserva todo lo que ya se había cargado bajando: si no, la lista se encogería
+    // y la vista saltaría. Y si se busca un elemento concreto, se sigue hasta encontrarlo.
+    const want = options.all === true ? Infinity : Math.max(PAGE_SIZE, listedPath === clientPath.value ? entries.value.length : 0);
+    const seek = options.select?.[0] ?? requestedName();
+    const page = await listPage(Math.min(MAX_PAGE, want), null);
+    let seekPages = MAX_SEEK_PAGES;
+    while (page.nextCursor !== null && current === requestId) {
+      const looking = seek !== null && seekPages > 0 && !page.entries.some((entry) => entry.name === seek);
+      if (page.entries.length >= want && !looking) break;
+      seekPages -= 1;
+      const next = await listPage(MAX_PAGE, page.nextCursor);
+      page.entries = joinPages(page.entries, next.entries);
+      page.total = next.total;
+      page.nextCursor = next.nextCursor;
+    }
     if (current !== requestId) return;
     settle();
+    listedPath = clientPath.value;
     remember(clientPath.value, page);
     // Recarga tras una operación (subida, copia, papelera…): los tamaños de aquí pueden haber cambiado.
-    if (options.keepSelection === true || options.select !== undefined) forgetDirSizes(clientPath.value);
+    if (options.keepSizes !== true && (options.keepSelection === true || options.select !== undefined)) forgetDirSizes(clientPath.value);
     entries.value = page.entries;
     total.value = page.total;
     nextCursor.value = page.nextCursor;
@@ -213,9 +254,13 @@ async function load(options: { keepSelection?: boolean; select?: string[] } = {}
     } else {
       selection.value = new Set();
     }
+    loading.value = false;
+    // Solo con la carpeta delante: si la carga falló, lo pedido en la dirección se intenta al recargar.
+    openRequestedFile();
   } catch (error) {
     if (current !== requestId) return;
     settle();
+    listedPath = null;
     listCache.delete(clientPath.value);
     failure.value = asApiError(error);
     entries.value = [];
@@ -223,29 +268,52 @@ async function load(options: { keepSelection?: boolean; select?: string[] } = {}
     nextCursor.value = null;
     if (failure.value.code === 'STORAGE_UNAVAILABLE') void storage.refresh();
   } finally {
-    if (current === requestId) {
-      loading.value = false;
-      openRequestedFile();
-    }
+    if (current === requestId) loading.value = false;
   }
 }
 
-async function loadMore(): Promise<void> {
-  if (nextCursor.value === null || loadingMore.value) return;
+/** Siguiente página. false: no había más o falló (no se insiste solo). */
+async function loadMore(): Promise<boolean> {
+  if (nextCursor.value === null || loadingMore.value) return false;
   const current = requestId;
   loadingMore.value = true;
   try {
-    const page = await api<FsListResponse>('/fs/list', { query: { path: clientPath.value, limit: PAGE_SIZE, cursor: nextCursor.value } });
-    if (current !== requestId) return;
-    entries.value = [...entries.value, ...page.entries];
+    const page = await listPage(PAGE_SIZE, nextCursor.value);
+    if (current !== requestId) return true;
+    entries.value = joinPages(entries.value, page.entries);
     total.value = page.total;
     nextCursor.value = page.nextCursor;
+    return true;
   } catch (error) {
-    toast(asApiError(error).message, { tone: 'danger' });
+    if (current === requestId) toast(asApiError(error).message, { tone: 'danger' });
+    return false;
   } finally {
     loadingMore.value = false;
   }
 }
+
+// Al acercarse al final de la lista se carga la página siguiente sin tener que pulsar nada (el
+// botón sigue ahí para el teclado y por si falla).
+const moreEl = ref<HTMLElement | null>(null);
+let moreObserver: IntersectionObserver | null = null;
+function watchMore(): void {
+  moreObserver?.disconnect();
+  if (moreEl.value === null || typeof IntersectionObserver === 'undefined') return;
+  moreObserver ??= new IntersectionObserver((seen) => {
+    if (!seen.some((item) => item.isIntersecting)) return;
+    // Observar de nuevo: si tras añadir la página el final sigue a la vista, avisa otra vez.
+    void loadMore().then((ok) => {
+      if (ok) void nextTick(watchMore);
+    });
+  }, { rootMargin: '900px 0px' });
+  moreObserver.observe(moreEl.value);
+}
+watch(moreEl, watchMore, { flush: 'post' });
+onBeforeUnmount(() => moreObserver?.disconnect());
+
+watch([sortKey, sortDesc], () => {
+  if (nextCursor.value !== null) void load({ keepSelection: true, keepSizes: true });
+});
 
 watch(clientPath, (path) => {
   returnTo.value = null;
@@ -281,8 +349,32 @@ watch(clientPath, (path) => {
   directThumbs.value = new Set();
   void load();
 }, { immediate: true });
+
+// Subidas que terminan: el listado se refresca una vez por tanda, no una por archivo (con cientos de
+// fotos sería releer la carpeta entera cientos de veces mientras el disco está escribiendo).
+const REFRESH_MS = 1200;
+let uploadedTimer: ReturnType<typeof setTimeout> | null = null;
+let uploadedHere = false;
 watch(completedTick, () => {
-  if (lastCompletedDest.value === clientPath.value) void load({ keepSelection: true });
+  const dest = lastCompletedDest.value;
+  const here = dest === clientPath.value;
+  if (!here && !dest.startsWith(clientPath.value === '/' ? '/' : `${clientPath.value}/`)) return;
+  // Cambia el tamaño de esa carpeta y de las que la contienen; el de las demás sigue valiendo.
+  forgetSizeOf(dest);
+  uploadedHere ||= here;
+  uploadedTimer ??= setTimeout(() => {
+    uploadedTimer = null;
+    const reload = uploadedHere;
+    uploadedHere = false;
+    if (reload) void load({ keepSelection: true, keepSizes: true });
+    else void measureListedDirs();
+  }, REFRESH_MS);
+}, { flush: 'sync' });
+watch(clientPath, () => {
+  uploadedHere = false;
+});
+onBeforeUnmount(() => {
+  if (uploadedTimer !== null) clearTimeout(uploadedTimer);
 });
 watch(storage.readable, (now, before) => {
   if (now && !before) void load({ keepSelection: true });
@@ -384,6 +476,11 @@ function storeDirSizes(list: ReadonlyArray<FsSizeResponse & { path: string }>): 
 function forgetDirSizes(dir: string): void {
   const prefix = dir === '/' ? '/' : `${dir}/`;
   const next = new Map([...dirSizes.value].filter(([key]) => !key.startsWith(prefix) && !(dir === key || dir.startsWith(`${key}/`))));
+  if (next.size !== dirSizes.value.size) dirSizes.value = next;
+}
+/** Olvida solo lo medido de `dir` y de las carpetas que la contienen. */
+function forgetSizeOf(dir: string): void {
+  const next = new Map([...dirSizes.value].filter(([key]) => key !== dir && !dir.startsWith(`${key}/`)));
   if (next.size !== dirSizes.value.size) dirSizes.value = next;
 }
 function sizeOf(entry: FsEntry): number {
@@ -523,7 +620,15 @@ function selectRange(name: string): void {
   focused.value = name;
 }
 
-function selectAll(): void {
+async function selectAll(): Promise<void> {
+  // «Todo» es toda la carpeta, no solo lo cargado hasta ahora.
+  if (nextCursor.value !== null) {
+    const path = clientPath.value;
+    const busy = toast(t('common.loading'), { busy: true });
+    await load({ keepSelection: true, keepSizes: true, all: true });
+    dismissToast(busy);
+    if (path !== clientPath.value) return;
+  }
   selection.value = new Set(sorted.value.map((entry) => entry.name));
   if (lastPointer !== 'mouse') selectMode.value = true;
 }
@@ -619,7 +724,11 @@ function reveal(name: string): void {
     const el = listing.value?.querySelector<HTMLElement>(`[data-entry="${CSS.escape(name)}"]`);
     if (el === null || el === undefined) return;
     const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    el.scrollIntoView({ block: 'center', behavior: still ? 'auto' : 'smooth' });
+    // Lejos (carpetas grandes) se salta: un recorrido animado por miles de filas marea y, con las
+    // filas sin pintar aún, acaba donde no es. Se recoloca al pintarse lo de alrededor.
+    const far = Math.abs(el.getBoundingClientRect().top) > window.innerHeight * 3;
+    el.scrollIntoView({ block: 'center', behavior: still || far ? 'auto' : 'smooth' });
+    if (far) requestAnimationFrame(() => requestAnimationFrame(() => el.scrollIntoView({ block: 'center' })));
     el.focus({ preventScroll: true });
     flashName.value = null;
     if (flashTimer !== null) clearTimeout(flashTimer);
@@ -640,24 +749,44 @@ function reveal(name: string): void {
  *  - ?sel=nombre (Favoritos o Recientes → «Abrir carpeta»): se selecciona y se destaca.
  */
 let revealing: string | null = null;
+
+/** Nombre pedido en la dirección (?ver= o ?sel=): la carga sigue página a página hasta encontrarlo. */
+function requestedName(): string | null {
+  if (viewerName.value !== null) return null;
+  const name = route.query.ver ?? route.query.sel;
+  return typeof name === 'string' && name !== '' ? name : null;
+}
+
+async function clearQuery(): Promise<void> {
+  await navigateTo({ path: route.path, query: {} }, { replace: true });
+}
+
 function openRequestedFile(): void {
+  if (route.query.visor !== undefined && !searchActive.value) {
+    // Resto de un visor abierto desde la búsqueda (página recargada): la búsqueda ya no está.
+    void clearQuery();
+    return;
+  }
   const searchFor = route.query.buscar;
   if (typeof searchFor === 'string' && searchFor.trim() !== '') {
     filter.value = searchFor.slice(0, 200);
-    void navigateTo({ path: route.path, query: {} }, { replace: true });
+    clearQuery();
     return;
   }
   const wanted = route.query.ver;
   const sel = route.query.sel;
   const back = route.query.volver;
   if (typeof wanted === 'string' && wanted !== '') {
+    // La dirección se queda como está mientras se ve el archivo: recargar o compartirla lo abre.
+    // Con el visor ya abierto (o cerrándose), una recarga del listado no manda sobre él.
+    if (viewerName.value !== null || wanted === leaving) return;
     if (files.value.some((file) => file.name === wanted)) {
       selectOnly(wanted);
-      viewerName.value = wanted;
       returnTo.value = typeof back === 'string' && RETURN_TARGETS.has(back) ? back : null;
-    } else {
-      toast(t('explorer.notInFolder', { name: wanted }), { tone: 'warn' });
+      viewerName.value = wanted;
+      return;
     }
+    toast(t('explorer.notInFolder', { name: wanted }), { tone: 'warn' });
   } else if (typeof sel === 'string' && sel !== '') {
     if (entries.value.some((entry) => entry.name === sel)) {
       filter.value = '';
@@ -674,7 +803,7 @@ function openRequestedFile(): void {
   // desplazamiento hasta el elemento va después, si no se perdería.
   const target = revealing;
   revealing = null;
-  void Promise.resolve(navigateTo({ path: route.path, query: {} }, { replace: true })).finally(() => {
+  void clearQuery().finally(() => {
     if (target !== null) setTimeout(() => reveal(target), 150);
   });
 }
@@ -685,26 +814,72 @@ watch(viewerIndex, (index) => {
   if (viewerName.value !== null && index === -1 && !loading.value) viewerName.value = null;
 });
 
-/** 20) Al cerrar el visor, el foco vuelve al archivo que se estaba viendo. */
+// ── El visor en el historial: «atrás» (botón o gesto del móvil) lo cierra en vez de salir de la
+// carpeta. Abrirlo añade ?ver=archivo a la dirección; pasar de archivo la sustituye.
+
+/** Carpeta en la que se abrió el visor: si ya se está en otra, no se toca su dirección. */
+let viewerDir: string | null = null;
+/** Archivo cuyo ?ver= se está quitando de la dirección (la navegación tarda un instante). */
+let leaving: string | null = null;
+const previousPage = (): unknown => (window.history.state as { back?: unknown } | null)?.back;
+
+watch(viewerName, (name, before) => {
+  const shown = typeof route.query.ver === 'string' ? route.query.ver : null;
+  if (name !== null) {
+    if (before === null) viewerDir = clientPath.value;
+    if (name === shown) return;
+    const to = { path: route.path, query: { ...route.query, ver: name } };
+    void (shown === null ? router.push(to) : router.replace(to));
+    return;
+  }
+  const same = viewerDir === clientPath.value;
+  viewerDir = null;
+  if (!same || shown === null) return;
+  leaving = shown;
+  if (previousPage() === router.resolve({ path: route.path }).fullPath) router.back();
+  else void clearQuery();
+});
+
+watch(() => [clientPath.value, route.query.ver] as const, ([path, ver], [beforePath]) => {
+  leaving = null;
+  if (path !== beforePath) return; // otra carpeta: lo abre su propia carga
+  if (typeof ver !== 'string' || ver === '') {
+    if (viewerName.value !== null) leaveViewer(viewerName.value); // «atrás»
+  } else if (ver !== viewerName.value) {
+    // «Adelante», o un enlace a otro archivo de esta misma carpeta.
+    if (files.value.some((file) => file.name === ver)) viewerName.value = ver;
+    else void load({ keepSelection: true, keepSizes: true });
+  }
+});
+
+/** Botón cerrar o Escape. */
 function closeViewer(): void {
   const name = viewerName.value;
-  viewerName.value = null;
   if (name === null) return;
   // Abierto desde Favoritos o Recientes: se vuelve allí (atrás en el historial si es la página anterior).
   const target = returnTo.value;
-  returnTo.value = null;
   if (target !== null) {
-    const state = window.history.state as { back?: unknown } | null;
-    if (state?.back === target) router.back();
+    returnTo.value = null;
+    viewerDir = null;
+    viewerName.value = null;
+    if (previousPage() === target) router.back();
     else void navigateTo(target);
     return;
   }
+  leaveViewer(name);
+}
+
+/** 20) Al cerrar el visor, el foco vuelve al archivo que se estaba viendo. */
+function leaveViewer(name: string): void {
+  viewerName.value = null;
+  returnTo.value = null;
   selectOnly(name);
   void nextTick(() => listing.value?.querySelector<HTMLElement>(`[data-entry="${CSS.escape(name)}"]`)?.focus({ preventScroll: false }));
 }
 
 const detailsSheet = ref(false);
-const wide = ref(true);
+const detailsClose = ref<HTMLButtonElement | null>(null);
+const wide = ref(typeof window === 'undefined' || window.matchMedia('(min-width: 1101px)').matches);
 let wideQuery: MediaQueryList | null = null;
 const onWideChange = (): void => {
   wide.value = wideQuery?.matches ?? true;
@@ -723,6 +898,29 @@ function showDetails(entry: FsEntry): void {
   detailsOpen.value = true;
   detailsSheet.value = window.matchMedia('(max-width: 1100px)').matches;
 }
+
+function closeSheet(): void {
+  detailsSheet.value = false;
+  const name = focused.value;
+  if (name !== null) void nextTick(() => listing.value?.querySelector<HTMLElement>(`[data-entry="${CSS.escape(name)}"]`)?.focus({ preventScroll: true }));
+}
+watch(detailsSheet, (open) => {
+  if (open) void nextTick(() => detailsClose.value?.focus({ preventScroll: true }));
+});
+
+/**
+ * La vista previa grande espera a que la selección se quede quieta: recorrer la lista con las
+ * flechas no debe pedir a la Pi una miniatura de 640 px por cada archivo por el que se pasa.
+ */
+const previewFor = ref<string | null>(null);
+let previewTimer: ReturnType<typeof setTimeout> | null = null;
+watch(() => single.value?.name ?? null, (name) => {
+  if (previewTimer !== null) clearTimeout(previewTimer);
+  previewTimer = name === null ? null : setTimeout(() => (previewFor.value = name), 180);
+}, { immediate: true });
+onBeforeUnmount(() => {
+  if (previewTimer !== null) clearTimeout(previewTimer);
+});
 
 function openInNewTab(entry: FsEntry): void {
   const url = entry.type === 'dir' ? explorerLink([...segments.value, entry.name]) : inlineUrl(pathOf(entry.name));
@@ -805,11 +1003,21 @@ function summarize(response: BatchResponse, verb: string): { ok: number; failed:
   return { ok, failed };
 }
 
+/** Operación sobre muchos elementos: el servidor admite 1000 por petición; se parte y se suma. */
+const BATCH = 500;
+async function inBatches(paths: readonly string[], send: (chunk: string[]) => Promise<BatchResponse>): Promise<BatchResponse> {
+  const results: BatchResponse['results'] = [];
+  for (let at = 0; at < paths.length; at += BATCH) results.push(...(await send(paths.slice(at, at + BATCH))).results);
+  return { results };
+}
+const sendToTrash = (list: readonly FsEntry[]): Promise<BatchResponse> =>
+  inBatches(list.map((entry) => pathOf(entry.name)), (paths) => api<BatchResponse>('/fs/trash', { method: 'POST', body: { paths }, timeoutMs: 0 }));
+
 async function trash(list: FsEntry[]): Promise<void> {
   if (!canWrite.value || list.length === 0) return;
   const busy = toast(t('explorer.trashing', { n: list.length, name: (list[0] as FsEntry).name }), { busy: true });
   try {
-    const response = await api<BatchResponse>('/fs/trash', { method: 'POST', body: { paths: list.map((entry) => pathOf(entry.name)) }, timeoutMs: 0 });
+    const response = await sendToTrash(list);
     dismissToast(busy);
     const { ok } = summarize(response, t('explorer.verbMoved'));
     const ids = response.results.flatMap((item) => (item.ok && item.path.startsWith('trash:') ? [item.path.slice(6)] : []));
@@ -853,10 +1061,10 @@ async function deleteForever(list: FsEntry[]): Promise<void> {
   if (!ok) return;
   const busy = toast(t('explorer.deleting'), { busy: true });
   try {
-    const moved = await api<BatchResponse>('/fs/trash', { method: 'POST', body: { paths: list.map((entry) => pathOf(entry.name)) }, timeoutMs: 0 });
+    const moved = await sendToTrash(list);
     const ids = moved.results.flatMap((item) => (item.ok && item.path.startsWith('trash:') ? [item.path.slice(6)] : []));
     summarize(moved, t('explorer.verbDeleted'));
-    if (ids.length > 0) await api('/trash/delete', { method: 'POST', body: { ids }, timeoutMs: 0 });
+    for (let at = 0; at < ids.length; at += BATCH) await api('/trash/delete', { method: 'POST', body: { ids: ids.slice(at, at + BATCH) }, timeoutMs: 0 });
     dismissToast(busy);
     if (ids.length > 0) toast(t('explorer.deletedForever', { n: ids.length }), { tone: 'ok' });
     void favorites.refresh();
@@ -870,7 +1078,7 @@ async function deleteForever(list: FsEntry[]): Promise<void> {
 async function restore(ids: string[]): Promise<void> {
   if (ids.length === 0) return;
   try {
-    const response = await api<BatchResponse>('/trash/restore', { method: 'POST', body: { ids } });
+    const response = await inBatches(ids, (chunk) => api<BatchResponse>('/trash/restore', { method: 'POST', body: { ids: chunk }, timeoutMs: 0 }));
     const { ok } = summarize(response, t('explorer.verbRestored'));
     if (ok > 0) void favorites.refresh();
     const restored = response.results.flatMap((item) => (item.ok ? [item.path] : []));
@@ -911,7 +1119,7 @@ function setClipboard(mode: 'cut' | 'copy', list: FsEntry[]): void {
 async function transfer(mode: 'move' | 'copy', paths: string[], destination: string): Promise<boolean> {
   const busy = toast(mode === 'copy' ? t('explorer.copying', { n: paths.length }) : t('explorer.moving'), { busy: true });
   try {
-    const response = await api<BatchResponse>(mode === 'copy' ? '/fs/copy' : '/fs/move', { method: 'POST', body: { paths, destination }, timeoutMs: 0 });
+    const response = await inBatches(paths, (chunk) => api<BatchResponse>(mode === 'copy' ? '/fs/copy' : '/fs/move', { method: 'POST', body: { paths: chunk, destination }, timeoutMs: 0 }));
     dismissToast(busy);
     const { ok } = summarize(response, mode === 'copy' ? t('explorer.verbCopied') : t('explorer.verbMoved'));
     if (ok > 0) {
@@ -995,12 +1203,11 @@ async function eachLimit<T>(items: readonly T[], limit: number, fn: (item: T) =>
  * (también las vacías de `emptyDirs`). Las carpetas se crean por niveles y en paralelo, con el
  * progreso a la vista: con miles de carpetas no parece que «no hace nada».
  */
-async function uploadTree(items: Array<{ file: File; rel: string }>, emptyDirs: readonly string[] = [], notice?: number): Promise<void> {
+async function uploadTree(items: Array<{ file: File; rel: string }>, base: string, emptyDirs: readonly string[] = [], notice?: number): Promise<void> {
   if ((items.length === 0 && emptyDirs.length === 0) || !canWrite.value) {
     if (notice !== undefined) dismissToast(notice);
     return;
   }
-  const base = clientPath.value;
   const dirs = new Set<string>();
   const addDir = (rel: string): void => {
     const parts = rel.split('/').filter(Boolean);
@@ -1050,7 +1257,7 @@ async function uploadTree(items: Array<{ file: File; rel: string }>, emptyDirs: 
     groups.set(dest, [...(groups.get(dest) ?? []), item.file]);
   }
   for (const [dest, group] of groups) enqueue(group, dest);
-  if (dirs.size > 0) void load({ keepSelection: true });
+  if (dirs.size > 0 && base === clientPath.value) void load({ keepSelection: true });
   if (items.length > 0) {
     toast(t('explorer.uploading', { n: items.length, name: (items[0] as { file: File }).file.name }), {
       action: { label: t('explorer.viewProgress'), run: openPanel },
@@ -1064,7 +1271,7 @@ function onPicked(event: Event): void {
   const input = event.target as HTMLInputElement;
   const picked = Array.from(input.files ?? []).map((file) => ({ file, rel: file.webkitRelativePath !== '' ? file.webkitRelativePath : file.name }));
   input.value = '';
-  void uploadTree(picked);
+  void uploadTree(picked, clientPath.value);
 }
 
 /**
@@ -1137,26 +1344,35 @@ function onDragLeave(): void {
   if (dragDepth === 0) dragging.value = false;
 }
 
-async function onDrop(event: DragEvent): Promise<void> {
+const fromComputer = (event: DragEvent): boolean => event.dataTransfer !== null && event.dataTransfer.types.includes('Files') && !event.dataTransfer.types.includes(INTERNAL);
+
+function onDrop(event: DragEvent): void {
   dragDepth = 0;
   dragging.value = false;
-  if (!canWrite.value || event.dataTransfer === null) return;
-  if (event.dataTransfer.types.includes(INTERNAL)) return; // soltado fuera de una carpeta: nada
+  if (fromComputer(event)) void uploadDropped(event.dataTransfer as DataTransfer, clientPath.value); // lo de la nube soltado fuera de una carpeta: nada
+}
+
+/** `base`: la carpeta donde se soltó, aunque se cambie de carpeta mientras se lee lo soltado. */
+async function uploadDropped(dropped: DataTransfer, base: string): Promise<void> {
+  if (!canWrite.value) {
+    toast(noWrite(), { tone: 'warn' });
+    return;
+  }
   // Hay que sacar las entradas YA: tras el primer await el navegador vacía dataTransfer.
-  const roots = Array.from(event.dataTransfer.items)
+  const roots = Array.from(dropped.items)
     .filter((item) => item.kind === 'file')
     .map((item) => item.webkitGetAsEntry?.() ?? null);
-  const plain = Array.from(event.dataTransfer.files);
+  const plain = Array.from(dropped.files);
   if (roots.length === 0 && plain.length === 0) return;
   if (roots.length === 0 || roots.some((entry) => entry === null)) {
-    await uploadTree(plain.map((file) => ({ file, rel: file.name })));
+    await uploadTree(plain.map((file) => ({ file, rel: file.name })), base);
     return;
   }
   // Aviso inmediato: leer carpetas grandes (p. ej. node_modules) lleva su tiempo.
   const notice = toast(t('explorer.readingDropped', { n: 0 }), { busy: true });
   const scanned = await scanDropped(roots as FileSystemEntry[], (n) => updateToast(notice, { message: t('explorer.readingDropped', { n }) }));
   if (scanned.failed > 0) toast(t('explorer.unreadableSkipped', { n: scanned.failed }), { tone: 'warn', timeoutMs: 8000 });
-  await uploadTree(scanned.files, scanned.emptyDirs, notice);
+  await uploadTree(scanned.files, base, scanned.emptyDirs, notice);
 }
 
 function onItemDragStart(event: DragEvent, entry: FsEntry): void {
@@ -1175,6 +1391,14 @@ function canDropInto(event: DragEvent, targetPath: string): boolean {
 }
 
 function onFolderDragOver(event: DragEvent, targetPath: string): void {
+  if (fromComputer(event) && canWrite.value) {
+    // Archivos del ordenador sobre una carpeta: se suben dentro de ella.
+    event.preventDefault();
+    event.stopPropagation();
+    (event.dataTransfer as DataTransfer).dropEffect = 'copy';
+    dropTarget.value = targetPath;
+    return;
+  }
   if (!canDropInto(event, targetPath)) return;
   event.preventDefault();
   event.stopPropagation();
@@ -1184,6 +1408,14 @@ function onFolderDragOver(event: DragEvent, targetPath: string): void {
 
 async function onFolderDrop(event: DragEvent, targetPath: string): Promise<void> {
   dropTarget.value = null;
+  if (fromComputer(event)) {
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepth = 0;
+    dragging.value = false;
+    await uploadDropped(event.dataTransfer as DataTransfer, targetPath);
+    return;
+  }
   if (!canDropInto(event, targetPath)) return;
   event.preventDefault();
   event.stopPropagation();
@@ -1338,13 +1570,15 @@ function columns(): number {
   return Math.max(1, Math.round(grid.clientWidth / (tile as HTMLElement).offsetWidth));
 }
 
-function moveFocus(step: number, extend: boolean): void {
+/** `free` (Ctrl): mueve el foco sin tocar la selección; Ctrl+Espacio marca o desmarca, como en Windows. */
+function moveFocus(step: number, extend: boolean, free = false): void {
   const names = sorted.value.map((entry) => entry.name);
   if (names.length === 0) return;
   const at = focused.value === null ? -1 : names.indexOf(focused.value);
   const next = Math.min(names.length - 1, Math.max(0, at === -1 ? 0 : at + step));
   const name = names[next] as string;
   if (extend) selectRange(name);
+  else if (free) focused.value = name;
   else selectOnly(name);
   void nextTick(() => listing.value?.querySelector<HTMLElement>(`[data-entry="${CSS.escape(name)}"]`)?.focus({ preventScroll: false }));
 }
@@ -1370,7 +1604,7 @@ function onKeydown(event: KeyboardEvent): void {
   const key = event.key;
   if (key === '/' && !ctrl) {
     filterInput.value?.focus();
-  } else if (ctrl && key.toLowerCase() === 'a') selectAll();
+  } else if (ctrl && key.toLowerCase() === 'a') void selectAll();
   else if (ctrl && (key.toLowerCase() === 'c' || key.toLowerCase() === 'x') && (window.getSelection()?.toString() ?? '') !== '') return; // copiar texto seleccionado
   else if (ctrl && key.toLowerCase() === 'c') setClipboard('copy', list);
   else if (ctrl && key.toLowerCase() === 'x' && canWrite.value) setClipboard('cut', list);
@@ -1379,21 +1613,25 @@ function onKeydown(event: KeyboardEvent): void {
   else if (key === 'Delete' && list.length > 0) void trash(list);
   else if (key === 'F2' && single.value !== null) void rename(single.value);
   else if (key === 'Enter' && single.value !== null) openEntry(single.value);
+  else if (key === ' ' && typeahead === '' && focused.value !== null) {
+    if (ctrl || selectMode.value || selection.value.has(focused.value)) toggle(focused.value);
+    else selectOnly(focused.value);
+  } else if (key === 'Escape' && detailsSheet.value) closeSheet();
   else if (key === 'Escape') stopSelecting();
   else if ((key === 'Backspace' || (event.altKey && key === 'ArrowUp')) && segments.value.length > 0) void navigateTo(explorerLink(segments.value.slice(0, -1)));
-  else if (key === 'ArrowDown') moveFocus(columns(), event.shiftKey);
-  else if (key === 'ArrowUp') moveFocus(-columns(), event.shiftKey);
-  else if (key === 'ArrowRight' && view.value === 'grid') moveFocus(1, event.shiftKey);
-  else if (key === 'ArrowLeft' && view.value === 'grid') moveFocus(-1, event.shiftKey);
-  else if (key === 'Home') moveFocus(-1e6, event.shiftKey);
-  else if (key === 'End') moveFocus(1e6, event.shiftKey);
+  else if (key === 'ArrowDown') moveFocus(columns(), event.shiftKey, ctrl);
+  else if (key === 'ArrowUp') moveFocus(-columns(), event.shiftKey, ctrl);
+  else if (key === 'ArrowRight' && view.value === 'grid') moveFocus(1, event.shiftKey, ctrl);
+  else if (key === 'ArrowLeft' && view.value === 'grid') moveFocus(-1, event.shiftKey, ctrl);
+  else if (key === 'Home') moveFocus(-1e6, event.shiftKey, ctrl);
+  else if (key === 'End') moveFocus(1e6, event.shiftKey, ctrl);
   else if ((key === 'ContextMenu' || (event.shiftKey && key === 'F10')) && single.value !== null) onItemContext(event, single.value);
   else if (key.length === 1 && !ctrl && !event.altKey) {
     // Escribir para saltar a un nombre, como en el Explorador de Windows.
-    typeahead += key.toLowerCase();
+    typeahead += fold(key);
     if (typeaheadTimer !== null) clearTimeout(typeaheadTimer);
     typeaheadTimer = setTimeout(() => (typeahead = ''), 800);
-    const match = sorted.value.find((entry) => entry.name.toLowerCase().startsWith(typeahead));
+    const match = sorted.value.find((entry) => fold(entry.name).startsWith(typeahead));
     if (match !== undefined) {
       selectOnly(match.name);
       void nextTick(() => listing.value?.querySelector<HTMLElement>(`[data-entry="${CSS.escape(match.name)}"]`)?.focus());
@@ -1416,7 +1654,8 @@ function onPointerDown(event: PointerEvent): void {
  * Subidas con destino en esta carpeta. Las terminadas siguen visibles hasta que el listado ya
  * muestra el archivo real (sin huecos ni saltos al pasar de «subiendo» a «guardado»).
  */
-const ghosts = computed(() => {
+const MAX_GHOSTS = 50;
+const allGhosts = computed(() => {
   const listed = new Set(entries.value.map((entry) => entry.name));
   return transfers.value.filter((item) => {
     if (item.dest !== clientPath.value || item.state === 'cancelled') return false;
@@ -1424,6 +1663,33 @@ const ghosts = computed(() => {
     return true;
   });
 });
+/** Al subir miles de archivos solo se pintan los primeros; el resto se cuenta (y está en «Subidas»). */
+const ghosts = computed(() => allGhosts.value.slice(0, MAX_GHOSTS));
+const hiddenGhosts = computed(() => allGhosts.value.length - ghosts.value.length);
+
+/**
+ * De qué depende lo que se ve de cada fila o tarjeta. Mover la selección en una carpeta con mil
+ * elementos repinta solo los que cambian, no los mil. Lo que se añada a la plantilla y dependa de
+ * algo más tiene que añadirse también aquí.
+ */
+function itemMemo(entry: FsEntry, extra: readonly unknown[]): unknown[] {
+  return [
+    entry,
+    clientPath.value,
+    locale.value,
+    canWrite.value,
+    touchSelecting.value,
+    selection.value.has(entry.name),
+    focused.value === entry.name || (focused.value === null && entry === sorted.value[0]),
+    isCut(entry),
+    isFav(entry),
+    dropTarget.value === pathOf(entry.name),
+    flashName.value === entry.name,
+    ...extra,
+  ];
+}
+const rowMemo = (entry: FsEntry): unknown[] => itemMemo(entry, entry.type === 'dir' ? [dirSizeLabel(entry).text] : [null]);
+const tileMemo = (entry: FsEntry): unknown[] => itemMemo(entry, [showThumb(entry), directThumbs.value.has(thumbKey(entry)), shownSize.value]);
 
 // En cuanto el archivo real aparece en la carpeta, su subida queda asentada para siempre: si
 // luego se elimina o se mueve, no vuelve a mostrarse «Guardado en el disco».
@@ -1733,13 +1999,13 @@ function ghostMenu(item: Transfer): MenuItem[] {
         </div>
 
         <template v-else>
-          <div v-if="view === 'list'" class="table" role="grid" aria-multiselectable="true" :aria-rowcount="sorted.length">
+          <div v-if="view === 'list'" class="table" role="grid" aria-multiselectable="true" :aria-rowcount="total + 1">
             <div class="row head muted" role="row">
               <button type="button" class="hcell" role="columnheader" :aria-sort="sortKey === 'name' ? (sortDesc ? 'descending' : 'ascending') : 'none'" @click="setSort('name')">{{ t('explorer.colName') }}<AppIcon v-if="sortKey === 'name'" :name="sortDesc ? 'chevron-down' : 'chevron-up'" :size="13" /></button>
               <button type="button" class="hcell" role="columnheader" :aria-sort="sortKey === 'size' ? (sortDesc ? 'descending' : 'ascending') : 'none'" @click="setSort('size')">{{ t('explorer.colSize') }}<AppIcon v-if="sortKey === 'size'" :name="sortDesc ? 'chevron-down' : 'chevron-up'" :size="13" /></button>
               <button type="button" class="hcell col-date" role="columnheader" :aria-sort="sortKey === 'date' ? (sortDesc ? 'descending' : 'ascending') : 'none'" @click="setSort('date')">{{ t('explorer.colModified') }}<AppIcon v-if="sortKey === 'date'" :name="sortDesc ? 'chevron-down' : 'chevron-up'" :size="13" /></button>
             </div>
-            <ul>
+            <ul role="rowgroup">
               <li
                 v-for="item in ghosts"
                 :key="`up-${item.id}`"
@@ -1765,9 +2031,13 @@ function ghostMenu(item: Transfer): MenuItem[] {
                 <span class="col-date cell" role="gridcell"><span class="gbar"><span :style="{ width: `${Math.floor(ghostPercent(item) * 100)}%` }" /></span></span>
                 <button type="button" class="dots" :aria-label="t('explorer.ghostActions', { name: item.name })" @click.stop="openMenuFor($event, ghostMenu(item), item.name)"><AppIcon name="more" /></button>
               </li>
+              <li v-if="hiddenGhosts > 0" class="row more-ghosts muted" style="order: 1" role="row">
+                <span role="gridcell">{{ t('transfers.moreItems', { n: hiddenGhosts }) }}</span>
+              </li>
               <li
                 v-for="entry in sorted"
                 :key="entry.name"
+                v-memo="rowMemo(entry)"
                 class="row item"
                 role="row"
                 :style="{ order: entry.type === 'dir' ? 0 : 2 }"
@@ -1809,6 +2079,9 @@ function ghostMenu(item: Transfer): MenuItem[] {
               class="tile ghost"
               :class="`g-${item.state}`"
               style="order: 1"
+              role="option"
+              aria-selected="false"
+              aria-disabled="true"
               :aria-label="`${item.name}: ${ghostStatus(item).text}`"
               @contextmenu.prevent.stop="openMenuFor($event, ghostMenu(item), item.name)"
               @click.stop="openMenuFor($event, ghostMenu(item), item.name)"
@@ -1824,9 +2097,11 @@ function ghostMenu(item: Transfer): MenuItem[] {
               <span class="tile-name">{{ item.finalName ?? item.name }}</span>
               <span class="tile-meta gstatus" :class="`t-${ghostStatus(item).tone}`">{{ ghostStatus(item).text }}</span>
             </li>
+            <li v-if="hiddenGhosts > 0" class="tile more-ghosts muted" style="order: 1" role="presentation">{{ t('transfers.moreItems', { n: hiddenGhosts }) }}</li>
             <li
               v-for="entry in sorted"
               :key="entry.name"
+              v-memo="tileMemo(entry)"
               class="tile"
               role="option"
               :style="{ order: entry.type === 'dir' ? 0 : 2 }"
@@ -1865,7 +2140,7 @@ function ghostMenu(item: Transfer): MenuItem[] {
             </li>
           </ul>
 
-          <div v-if="nextCursor !== null" class="more">
+          <div v-if="nextCursor !== null" ref="moreEl" class="more">
             <span class="muted">{{ t('explorer.showing', { n: entries.length, total }) }}</span>
             <button type="button" class="btn" :disabled="loadingMore" @click.stop="loadMore">{{ loadingMore ? t('common.loading') : t('explorer.loadMore') }}</button>
           </div>
@@ -1877,12 +2152,19 @@ function ghostMenu(item: Transfer): MenuItem[] {
         </template>
       </section>
 
-      <div v-if="detailsSheet" class="sheet-backdrop" aria-hidden="true" @click="detailsSheet = false" />
-      <aside v-if="!loading && entries.length > 0 && !searchActive && (detailsOpen || detailsSheet)" :aria-label="t('explorer.itemDetails')" class="card details" :class="{ sheet: detailsSheet }">
-        <button type="button" class="d-close" :aria-label="t('explorer.closeDetails')" :title="t('explorer.closeDetails')" @click="detailsSheet ? (detailsSheet = false) : (detailsOpen = false)"><AppIcon name="close" :size="16" /></button>
+      <div v-if="detailsSheet" class="sheet-backdrop" aria-hidden="true" @click="closeSheet" />
+      <aside
+        v-if="!loading && entries.length > 0 && !searchActive && (detailsVisible || detailsSheet)"
+        :aria-label="t('explorer.itemDetails')"
+        :role="detailsSheet ? 'dialog' : undefined"
+        :aria-modal="detailsSheet ? 'true' : undefined"
+        class="card details"
+        :class="{ sheet: detailsSheet }"
+      >
+        <button ref="detailsClose" type="button" class="d-close" :aria-label="t('explorer.closeDetails')" :title="t('explorer.closeDetails')" @click="detailsSheet ? closeSheet() : (detailsOpen = false)"><AppIcon name="close" :size="16" /></button>
         <template v-if="single">
           <div class="preview">
-            <img v-if="showThumb(single)" :src="thumbSrc(single, 640)" alt="" @error="markBroken(single.name)">
+            <img v-if="showThumb(single) && previewFor === single.name" :src="thumbSrc(single, 640)" alt="" @error="markBroken(single.name)">
             <DbsFolderIcon v-else-if="isBackupStudioFolder(single)" :size="56" />
             <AppIcon v-else :name="fileKind(single.name, single.type).icon" :size="48" :stroke="1.4" :class="iconClass(single)" />
           </div>
@@ -2327,6 +2609,10 @@ h2 {
   border: 0;
   background: none;
   color: var(--muted);
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
   padding: 4px;
 }
 
@@ -2525,6 +2811,27 @@ h2 {
 .row.item {
   outline: none;
   cursor: default;
+}
+
+/* Lo que está fuera de la pantalla no se maqueta ni se pinta: carpetas de miles de elementos fluidas. */
+.row.item {
+  content-visibility: auto;
+  /* Sin contenido manda min-height: la fila mide lo mismo antes y después de pintarse. */
+  contain-intrinsic-size: auto 1px;
+}
+
+.tile:not(.ghost) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 190px;
+}
+
+.row.more-ghosts,
+.tile.more-ghosts {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  font-size: 13px;
 }
 
 .row.item:last-child {
@@ -3275,6 +3582,12 @@ h2 {
 }
 
 @media (pointer: coarse) {
+  /* iOS amplía la página al enfocar un campo con letra menor de 16 px. */
+  .search input,
+  .sort-key {
+    font-size: 16px;
+  }
+
   .dots {
     opacity: 1;
   }

@@ -57,7 +57,45 @@ async function withPasskey(): Promise<void> {
   }
 }
 
-onMounted(async () => {
+// ── Servidor inalcanzable (Pi apagada, fuera de casa sin Tailscale) ─────────────────────────
+// Sin saber si hay sesión, un formulario que siempre falla solo confunde: se dice qué pasa y se
+// reintenta solo hasta que contesta.
+const RETRY_MS = 4000;
+const connecting = ref(!session.checked.value);
+const retrying = ref(false);
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function connect(): Promise<void> {
+  if (retrying.value) return;
+  if (retryTimer !== null) clearTimeout(retryTimer);
+  retryTimer = null;
+  retrying.value = true;
+  try {
+    await session.refresh();
+    if (session.needsOwner.value) return void (await navigateTo('/configuracion', { replace: true }));
+    if (session.user.value !== null) return await finish();
+    connecting.value = false;
+    void offerPasskeys();
+  } catch {
+    retryTimer = setTimeout(() => void connect(), RETRY_MS);
+  } finally {
+    retrying.value = false;
+  }
+}
+const reconnect = (): void => {
+  if (connecting.value) void connect();
+};
+onMounted(() => {
+  window.addEventListener('online', reconnect);
+  if (connecting.value) void connect();
+  else void offerPasskeys();
+});
+onBeforeUnmount(() => {
+  window.removeEventListener('online', reconnect);
+  if (retryTimer !== null) clearTimeout(retryTimer);
+});
+
+async function offerPasskeys(): Promise<void> {
   passkeyReady.value = passkeysSupported();
   // Autocompletado: el navegador ofrece las llaves guardadas al tocar el campo de usuario.
   if (await conditionalMediationAvailable()) {
@@ -74,7 +112,7 @@ onMounted(async () => {
       }
     }
   }
-});
+}
 onBeforeUnmount(() => conditional?.abort());
 
 // Enlace discreto a la guía de Tailscale (se oculta si ya se entra por Tailscale).
@@ -84,7 +122,13 @@ const guideOpen = ref(false);
 
 <template>
   <div>
-    <form class="card form" @submit.prevent="submit">
+    <section v-if="connecting" class="card form connecting" role="status">
+      <span class="wait" aria-hidden="true" />
+      <h1>{{ t('auth.connectingTitle') }}</h1>
+      <p class="muted">{{ remote ? t('auth.connectingRemote') : t('auth.connectingLocal') }}</p>
+      <button type="button" class="btn" :disabled="retrying" @click="connect"><AppIcon name="refresh" />{{ t('common.retry') }}</button>
+    </section>
+    <form v-else class="card form" @submit.prevent="submit">
       <div>
         <h1>{{ t('auth.title') }}</h1>
         <p class="muted">{{ t('auth.subtitle') }}</p>
@@ -124,6 +168,36 @@ h1 {
   font-size: 24px;
   font-weight: 700;
   letter-spacing: -0.02em;
+}
+
+.connecting {
+  align-items: center;
+  text-align: center;
+}
+
+.connecting h1 {
+  font-size: 20px;
+}
+
+.wait {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 3px solid var(--track);
+  border-top-color: var(--accent);
+  animation: wait 0.9s linear infinite;
+}
+
+@keyframes wait {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wait {
+    animation-duration: 4s;
+  }
 }
 
 .big {

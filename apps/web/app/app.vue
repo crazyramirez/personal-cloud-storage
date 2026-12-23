@@ -5,6 +5,7 @@ useHead({ htmlAttrs: { lang: () => locale.value } });
 
 <template>
   <div class="statusbar" aria-hidden="true" />
+  <NuxtRouteAnnouncer />
   <NuxtLayout>
     <NuxtPage />
   </NuxtLayout>

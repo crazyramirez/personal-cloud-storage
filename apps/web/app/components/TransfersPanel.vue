@@ -4,12 +4,20 @@
  * desplegable bajo el icono; en el móvil ocupa toda la pantalla. Solo muestra lo pendiente
  * (subiendo, en cola, en pausa, en espera o con error): lo terminado desaparece solo.
  */
-const { pending, totals, active, panelOpen, completedTick, pauseAll, resumeAll } = useTransfers();
+const { pending, totals, active, panelOpen, completedTick, pauseAll, resumeAll, retryFailed } = useTransfers();
 const panel = ref<HTMLElement | null>(null);
 const closeButton = ref<HTMLButtonElement | null>(null);
 let returnFocus: HTMLElement | null = null;
 
 const hasPaused = computed(() => pending.value.some((item) => item.state === 'paused'));
+/**
+ * Con miles de archivos en cola, pintar una fila por cada uno bloquearía la pestaña: se ven los
+ * primeros, con los que piden atención (error, en espera) y los que se están subiendo delante.
+ */
+const MAX_ROWS = 100;
+const RANK: Record<TransferState, number> = { error: 0, uploading: 1, waiting: 2, paused: 3, queued: 4, done: 5, cancelled: 5 };
+const rows = computed(() => (pending.value.length <= MAX_ROWS ? pending.value : [...pending.value].sort((a, b) => RANK[a.state] - RANK[b.state]).slice(0, MAX_ROWS)));
+
 const summary = computed(() => {
   if (pending.value.length === 0) return t('transfers.summaryNone');
   if (totals.value.uploading === 0) return active.value.length > 0 ? t('transfers.stateWaiting') : t('transfers.summaryAllPaused');
@@ -28,7 +36,23 @@ function close(): void {
 
 function onKey(event: KeyboardEvent): void {
   // Con un diálogo de confirmación abierto, Escape es suyo.
-  if (event.key === 'Escape' && document.querySelector('dialog[open]') === null) close();
+  if (document.querySelector('dialog[open], .ctx') !== null) return;
+  if (event.key === 'Escape') close();
+  else if (event.key === 'Tab') keepFocus(event);
+}
+
+/** Tab recorre solo el panel mientras está abierto (en el móvil tapa toda la pantalla). */
+function keepFocus(event: KeyboardEvent): void {
+  const items = [...(panel.value?.querySelectorAll<HTMLElement>('button:not([disabled]), a[href]') ?? [])];
+  const first = items[0];
+  const last = items.at(-1);
+  if (first === undefined || last === undefined) return;
+  const active = document.activeElement;
+  const outside = panel.value?.contains(active) !== true;
+  if (event.shiftKey && (outside || active === first)) last.focus();
+  else if (!event.shiftKey && (outside || active === last)) first.focus();
+  else return;
+  event.preventDefault();
 }
 
 watch(panelOpen, async (open) => {
@@ -76,6 +100,7 @@ watch(
     <section ref="panel" class="panel" role="dialog" aria-labelledby="tp-title">
       <header class="head">
         <h2 id="tp-title">{{ t('transfers.title') }}</h2>
+        <button v-if="totals.failed > 1" type="button" class="btn" @click="retryFailed"><AppIcon name="refresh" :stroke="1.9" />{{ t('transfers.retryAll') }}</button>
         <button v-if="active.length > 0" type="button" class="btn" @click="pauseAll"><AppIcon name="pause" :stroke="1.9" />{{ t('transfers.pauseAll') }}</button>
         <button v-else-if="hasPaused" type="button" class="btn" @click="resumeAll"><AppIcon name="play" :stroke="1.9" />{{ t('transfers.resumeAll') }}</button>
         <button ref="closeButton" type="button" class="btn btn-icon btn-ghost" :aria-label="t('transfers.close')" @click="close"><AppIcon name="close" :stroke="1.9" /></button>
@@ -91,7 +116,8 @@ watch(
       </div>
 
       <ul v-if="pending.length > 0" class="rows">
-        <TransferRow v-for="item in pending" :key="item.id" :transfer="item" />
+        <TransferRow v-for="item in rows" :key="item.id" :transfer="item" />
+        <li v-if="pending.length > rows.length" class="muted rest">{{ t('transfers.moreItems', { n: pending.length - rows.length }) }}</li>
       </ul>
       <div v-else class="empty">
         <span class="empty-ico"><AppIcon name="upload" :size="26" :stroke="1.8" /></span>
@@ -180,6 +206,12 @@ h2 {
   flex-direction: column;
   gap: 8px;
   padding: 12px;
+}
+
+.rest {
+  padding: 6px;
+  text-align: center;
+  font-size: 13px;
 }
 
 .empty {

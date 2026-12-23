@@ -33,14 +33,23 @@ export interface Transfer {
    */
   settled: boolean;
   uploadId: string | null;
+  /** Bloque que propone el servidor (el mayor que se usa). */
   chunkSize: number;
+  /** Bloque actual: se reduce si la conexión es tan lenta que uno entero no llega a tiempo. */
+  chunk: number;
   attempts: number;
+  /** Vueltas a empezar seguidas sin avanzar: a la tercera se deja de insistir. */
+  restarts: number;
 }
 
 const MAX_PARALLEL = 2;
 const UPLOAD_CONTENT_TYPE = 'application/offset+octet-stream';
 const UPLOAD_OFFSET_HEADER = 'upload-offset';
 const SPEED_WINDOW_MS = 5000;
+const CHUNK_TIMEOUT_MS = 120_000;
+/** Por debajo de esto no se parte más: 256 KiB en dos minutos son 2 KB/s. */
+const MIN_CHUNK = 256 * 1024;
+const MAX_RESTARTS = 3;
 
 const transfers = ref<Transfer[]>([]);
 /** Panel de subidas de la cabecera (desplegable en ordenador, pantalla completa en el móvil). */
@@ -71,6 +80,29 @@ function trackSpeed(transfer: Transfer): void {
   if (first !== undefined && now - first[0] > 250) {
     transfer.speed = ((transfer.uploaded - first[1]) * 1000) / (now - first[0]);
   }
+}
+
+/** ¿Se puede leer todavía el archivo del dispositivo? (No, si se movió, se borró o cambió.) */
+async function readable(file: File, offset: number): Promise<boolean> {
+  try {
+    await file.slice(offset, offset + 1).arrayBuffer();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function fail(transfer: Transfer, key: string, text = ''): void {
+  transfer.state = 'error';
+  transfer.messageKey = key;
+  transfer.messageText = text;
+}
+
+/** Vuelve a la cola sin espera, pero no sin fin: tras varios intentos seguidos sin avanzar, error. */
+function restart(transfer: Transfer, message: string): void {
+  transfer.restarts += 1;
+  if (transfer.restarts > MAX_RESTARTS) fail(transfer, '', message);
+  else transfer.state = 'queued';
 }
 
 function scheduleRetry(transfer: Transfer): void {
@@ -105,6 +137,7 @@ async function run(transfer: Transfer): Promise<void> {
       });
       transfer.uploadId = init.id;
       transfer.chunkSize = init.chunkSize;
+      transfer.chunk = Math.min(transfer.chunk, init.chunkSize);
       transfer.uploaded = init.offset;
     } else {
       // Reanudación: el servidor dice desde dónde continuar (solo cuenta lo que confirmó en disco).
@@ -113,16 +146,22 @@ async function run(transfer: Transfer): Promise<void> {
     }
 
     while (transfer.uploaded < transfer.size) {
-      const end = Math.min(transfer.uploaded + transfer.chunkSize, transfer.size);
+      const end = Math.min(transfer.uploaded + transfer.chunk, transfer.size);
+      const sentAt = performance.now();
       const response = await apiResponse(`/uploads/${transfer.uploadId}`, {
         method: 'PATCH',
         raw: transfer.file.slice(transfer.uploaded, end),
         headers: { 'content-type': UPLOAD_CONTENT_TYPE, [UPLOAD_OFFSET_HEADER]: String(transfer.uploaded) },
         signal,
-        timeoutMs: 120_000,
+        timeoutMs: CHUNK_TIMEOUT_MS,
       });
       transfer.uploaded = Number(response.headers.get(UPLOAD_OFFSET_HEADER) ?? end);
       transfer.attempts = 0;
+      transfer.restarts = 0;
+      // La conexión mejora: bloques mayores otra vez (menos idas y vueltas).
+      if (transfer.chunk < transfer.chunkSize && performance.now() - sentAt < CHUNK_TIMEOUT_MS / 8) {
+        transfer.chunk = Math.min(transfer.chunkSize, transfer.chunk * 2);
+      }
       trackSpeed(transfer);
     }
 
@@ -143,9 +182,28 @@ async function run(transfer: Transfer): Promise<void> {
     if (signal.aborted) {
       // Pausa o cancelación: el estado ya lo fijó quien abortó.
     } else if (error instanceof ApiError && error.code === 'OFFSET_MISMATCH' && typeof error.details['offset'] === 'number') {
+      if (error.details['offset'] > transfer.uploaded) transfer.restarts = 0;
       transfer.uploaded = error.details['offset'];
-      transfer.state = 'queued';
+      restart(transfer, error.message);
+    } else if (error instanceof ApiError && error.status === 401) {
+      // Sesión caducada: la subida no se pierde. Sigue sola al volver a entrar (ver app.client.ts).
+      // Las que estaban en cola esperan también: probar una a una solo daría el mismo error.
+      for (const item of transfers.value) {
+        if (item !== transfer && item.state !== 'queued') continue;
+        item.state = 'waiting';
+        item.messageText = '';
+        item.messageKey = 'transfers.waitSession';
+      }
+    } else if (error instanceof ApiError && error.code === 'INSUFFICIENT_STORAGE') {
+      // Esperar no libera espacio: se dice y se reintenta cuando la persona haga sitio.
+      fail(transfer, '', error.message);
+    } else if (error instanceof ApiError && error.code === 'NETWORK' && transfer.size > 0 && !(await readable(transfer.file, Math.min(transfer.uploaded, transfer.size - 1)))) {
+      // El navegador da el mismo error que sin red cuando no puede leer el archivo: reintentar no sirve.
+      if (!signal.aborted) fail(transfer, 'transfers.fileUnreadable');
     } else if (error instanceof ApiError && (error.code === 'STORAGE_UNAVAILABLE' || error.code === 'NETWORK' || error.code === 'TIMEOUT' || error.status >= 500 || error.retryable)) {
+      if (signal.aborted) return; // pausada mientras se comprobaba el archivo
+      // Un bloque entero no llegó a tiempo: el siguiente intento, más pequeño (si no, no acabaría nunca).
+      if (error.code === 'TIMEOUT') transfer.chunk = Math.max(MIN_CHUNK, Math.floor(transfer.chunk / 2));
       transfer.state = 'waiting';
       transfer.messageText = '';
       transfer.messageKey =
@@ -161,11 +219,11 @@ async function run(transfer: Transfer): Promise<void> {
       // La subida caducó o se perdió su temporal en el servidor: se empieza de nuevo.
       transfer.uploadId = null;
       transfer.uploaded = 0;
-      transfer.state = 'queued';
+      restart(transfer, error.message);
+    } else if (error instanceof Error) {
+      fail(transfer, '', error.message);
     } else {
-      transfer.state = 'error';
-      transfer.messageKey = error instanceof Error ? '' : 'transfers.unknownError';
-      transfer.messageText = error instanceof Error ? error.message : '';
+      fail(transfer, 'transfers.unknownError');
     }
   } finally {
     controllers.delete(transfer.id);
@@ -227,7 +285,9 @@ export function useTransfers() {
         settled: false,
         uploadId: null,
         chunkSize: 8 * 1024 * 1024,
+        chunk: 8 * 1024 * 1024,
         attempts: 0,
+        restarts: 0,
       });
     }
     pump();
@@ -247,10 +307,16 @@ export function useTransfers() {
     const transfer = find(id);
     if (transfer === undefined || (transfer.state !== 'paused' && transfer.state !== 'error' && transfer.state !== 'waiting')) return;
     clearTimeout(retryTimers.get(id));
+    transfer.restarts = 0;
     transfer.state = 'queued';
     transfer.messageKey = '';
     transfer.messageText = '';
     pump();
+  }
+
+  /** Descarta todo lo pendiente (cerrar sesión, entrar con otra cuenta). */
+  function cancelAll(): void {
+    for (const transfer of [...pending.value]) cancel(transfer.id);
   }
 
   function cancel(id: number): void {
@@ -304,9 +370,13 @@ export function useTransfers() {
     for (const transfer of transfers.value) if (transfer.state === 'paused') resume(transfer.id);
   }
 
+  function retryFailed(): void {
+    for (const transfer of transfers.value) if (transfer.state === 'error') resume(transfer.id);
+  }
+
   function openPanel(): void {
     panelOpen.value = true;
   }
 
-  return { transfers, active, busy, pending, totals, panelOpen, openPanel, completedTick, lastCompletedDest, enqueue, pause, resume, cancel, confirmCancel, resumeWaiting, pauseAll, resumeAll };
+  return { transfers, active, busy, pending, totals, panelOpen, openPanel, completedTick, lastCompletedDest, enqueue, pause, resume, cancel, confirmCancel, cancelAll, resumeWaiting, pauseAll, resumeAll, retryFailed };
 }

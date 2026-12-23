@@ -2,7 +2,8 @@
 const session = useSession();
 const storage = useStorage();
 const { theme, toggle } = useTheme();
-const { pending, totals, panelOpen } = useTransfers();
+const { pending, totals, panelOpen, cancelAll } = useTransfers();
+const { clipboard } = useFileClipboard();
 const route = useRoute();
 /** Acceso fuera de casa por Tailscale. */
 const remote = viaTailscale();
@@ -74,9 +75,33 @@ function isActive(to: string): boolean {
   return route.path === to || route.path.startsWith(`${to}/`);
 }
 
+const leaving = ref(false);
 async function signOut(): Promise<void> {
-  await session.logout();
-  await navigateTo('/entrar');
+  if (leaving.value) return;
+  if (pending.value.length > 0) {
+    const ok = await confirmDialog({
+      title: t('nav.signOutBusyTitle'),
+      message: t('nav.signOutBusyMessage', { n: pending.value.length }),
+      confirm: t('nav.signOut'),
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  leaving.value = true;
+  try {
+    if (pending.value.length > 0) {
+      // Solo se descartan si el servidor contesta: sin conexión, salir falla y no se pierde nada.
+      await api('/auth/me', { handle401: false, timeoutMs: 10_000 });
+      cancelAll();
+    }
+    await session.logout();
+    clipboard.value = null;
+    await navigateTo('/entrar');
+  } catch {
+    toast(t('nav.signOutFailed'), { tone: 'danger' });
+  } finally {
+    leaving.value = false;
+  }
 }
 const appVersion = useAppVersion();
 </script>
@@ -154,7 +179,7 @@ const appVersion = useAppVersion();
             <AppIcon :name="theme === 'dark' ? 'sun' : 'moon'" />
           </button>
           <span v-if="session.user.value" class="who"><span class="avatar" aria-hidden="true">{{ session.user.value.username.charAt(0).toUpperCase() }}</span>{{ session.user.value.username }}</span>
-          <button type="button" class="btn" @click="signOut"><AppIcon name="logout" />{{ t('nav.signOut') }}</button>
+          <button type="button" class="btn" :disabled="leaving" @click="signOut"><AppIcon name="logout" />{{ t('nav.signOut') }}</button>
         </div>
       </header>
       <main class="content">

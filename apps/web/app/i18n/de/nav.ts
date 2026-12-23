@@ -15,5 +15,8 @@ export default {
   lightTheme: 'Zum hellen Design wechseln',
   darkTheme: 'Zum dunklen Design wechseln',
   signOut: 'Abmelden',
+  signOutBusyTitle: 'Abmelden und Uploads verwerfen?',
+  signOutBusyMessage: (p) => (Number(p.n) === 1 ? '1 Upload ist noch nicht fertig. Wenn Sie sich jetzt abmelden, wird er verworfen.' : `${p.n} Uploads sind noch nicht fertig. Wenn Sie sich jetzt abmelden, werden sie verworfen.`),
+  signOutFailed: 'Abmelden nicht möglich: Der Server antwortet nicht. Sie sind auf diesem Gerät weiterhin angemeldet.',
   tagline: 'Ihre Cloud auf Ihrer Festplatte',
 } satisfies Translation<typeof source>;

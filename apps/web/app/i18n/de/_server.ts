@@ -9,6 +9,7 @@ export default {
   'Hay un bloque en curso: vuelve a intentarlo': 'Ein Block wird noch hochgeladen. Versuchen Sie es erneut.',
   'La cuenta de propietario ya existe': 'Das Inhaberkonto existiert bereits',
   'La subida ya no admite datos': 'Dieser Upload nimmt keine Daten mehr an',
+  'Para tu propia cuenta usa «Cambiar contraseña»': 'Für Ihr eigenes Konto verwenden Sie „Passwort ändern“',
   'No puedes eliminar tu propia cuenta': 'Sie können Ihr eigenes Konto nicht löschen',
   'No se pudo encontrar un nombre libre': 'Es wurde kein freier Name gefunden',
   'Ya existe un elemento con ese nombre': 'Es gibt bereits ein Element mit diesem Namen',
@@ -100,6 +101,7 @@ export default {
   'Usuario o contraseña incorrectos': 'Nutzername oder Passwort falsch',
   'El archivo está vacío': 'Die Datei ist leer',
   'El servidor no tiene LibreOffice instalado': 'LibreOffice ist auf dem Server nicht installiert',
+  'La petición se canceló antes de empezar': 'Die Anfrage wurde vor dem Start abgebrochen',
   'El servidor no tiene ffmpeg instalado': 'ffmpeg ist auf dem Server nicht installiert',
   'Este archivo no tiene audio ni vídeo reproducible': 'Diese Datei enthält kein abspielbares Audio oder Video',
   'Falta la herramienta fio en el servidor (pcloud-install-packages.sh)':

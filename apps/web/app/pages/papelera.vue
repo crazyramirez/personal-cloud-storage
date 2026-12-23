@@ -53,6 +53,13 @@ function onClick(event: MouseEvent, entry: TrashEntry): void {
   selection.value = next;
 }
 
+/** Espacio con el foco en una fila: la marca o la desmarca. */
+function toggle(entry: TrashEntry): void {
+  const next = new Set(selection.value);
+  if (!next.delete(entry.id)) next.add(entry.id);
+  selection.value = next;
+}
+
 async function restore(list: TrashEntry[]): Promise<void> {
   if (list.length === 0) return;
   try {
@@ -204,6 +211,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
           @click="onClick($event, entry)"
           @dblclick="restore([entry])"
           @keydown.enter="restore([entry])"
+          @keydown.space.prevent="toggle(entry)"
           @contextmenu.prevent.stop="openMenuFor($event, itemMenu(entry), entry.name)"
         >
           <span class="name">

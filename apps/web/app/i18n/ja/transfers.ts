@@ -8,6 +8,8 @@ export default {
   close: 'アップロードを閉じる',
   pauseAll: 'すべて一時停止',
   resumeAll: 'すべて再開',
+  retryAll: 'すべて再試行',
+  moreItems: 'ほか {n} 件が待機中',
   globalProgress: '全体の進行状況',
   summaryNone: '実行中のアップロードはありません',
   summaryAllPaused: 'すべて一時停止中',
@@ -37,5 +39,7 @@ export default {
   waitNetwork: 'サーバーに接続できません。自動で再試行します。',
   waitTimeout: 'サーバーの応答に時間がかかっています。自動で再試行します。',
   waitBusy: 'サーバーがビジー状態です。自動で再試行します。',
+  waitSession: 'セッションの有効期限が切れました。もう一度サインインすると自動的に再開します。',
+  fileUnreadable: 'このファイルは端末で読み取れなくなりました。移動、削除、または変更されています。もう一度追加してください。',
   unknownError: '不明なエラー',
 } satisfies Translation<typeof source>;

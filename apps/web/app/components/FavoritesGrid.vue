@@ -1018,4 +1018,11 @@ const titleId = `t-favoritos-${props.mode}`;
   -webkit-user-select: none !important;
   user-select: none !important;
 }
+
+/* iOS amplía la página al enfocar un campo con letra menor de 16 px. */
+@media (pointer: coarse) {
+  .search input {
+    font-size: 16px;
+  }
+}
 </style>

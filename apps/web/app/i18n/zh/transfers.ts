@@ -8,6 +8,8 @@ export default {
   close: '关闭上传',
   pauseAll: '全部暂停',
   resumeAll: '全部继续',
+  retryAll: '全部重试',
+  moreItems: '队列中还有 {n} 个',
   globalProgress: '总进度',
   summaryNone: '没有正在进行的上传',
   summaryAllPaused: '已全部暂停',
@@ -37,5 +39,7 @@ export default {
   waitNetwork: '未连接到服务器。将自动重试。',
   waitTimeout: '服务器响应缓慢。将自动重试。',
   waitBusy: '服务器繁忙。将自动重试。',
+  waitSession: '登录已过期。重新登录后会自动继续上传。',
+  fileUnreadable: '无法再读取设备上的此文件：它已被移动、删除或更改。请重新添加。',
   unknownError: '未知错误',
 } satisfies Translation<typeof source>;

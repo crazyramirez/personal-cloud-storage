@@ -49,6 +49,7 @@ let confirmShownFor: string | null = null;
 
 async function askSync(never: boolean): Promise<void> {
   const ok = await confirmDialog({
+    global: true,
     title: t('backup.promptSyncTitle'),
     message: never ? t('backup.promptSyncNever') : t('backup.promptSyncMessage', { days: status.value?.retentionDays ?? 90 }),
     confirm: t('backup.syncNow'),
@@ -59,6 +60,7 @@ async function askSync(never: boolean): Promise<void> {
 async function offerAssign(disk: BackupDiskView, current: BackupStatusResponse): Promise<void> {
   const replacing = current.assigned !== null;
   const ok = await confirmDialog({
+    global: true,
     title: replacing ? t('backup.promptOtherTitle') : t('backup.promptNewTitle'),
     message: replacing
       ? t('backup.promptOtherMessage', { name: diskName(disk), assigned: diskName(current.assigned!) })
@@ -99,6 +101,7 @@ async function react(current: BackupStatusResponse): Promise<void> {
       if (confirmShownFor === key) return;
       confirmShownFor = key;
       const ok = await confirmDialog({
+        global: true,
         title: t('backup.confirmTitle'),
         message: current.problem === 'SOURCE_EMPTY' ? t('backup.confirmEmpty') : t('backup.confirmRemoved', { n: current.pendingPlan.removedFiles, days: current.retentionDays }),
         confirm: t('backup.confirmGo'),

@@ -20,6 +20,7 @@ const props = defineProps<{
 }>();
 
 const favorites = useFavorites();
+const storage = useStorage();
 const results = ref<FsSearchResult[]>([]);
 /** Búsqueda (carpeta + texto) a la que corresponden los resultados mostrados. */
 const shownFor = ref('');
@@ -148,9 +149,24 @@ function open(item: FsSearchResult): void {
     return;
   }
   viewer.value = { dir: item.dir, name: item.name };
+  // Una entrada en el historial: «atrás» cierra el visor sin perder la búsqueda.
+  void router.push({ path: route.path, query: { visor: '1' } });
 }
 
+const route = useRoute();
+const router = useRouter();
+watch(() => route.query.visor, (visor) => {
+  if (visor === undefined) hideViewer();
+});
+watch(viewer, (now) => {
+  if (now === null && route.query.visor !== undefined) router.back();
+});
+
 function closeViewer(): void {
+  hideViewer();
+}
+
+function hideViewer(): void {
   const current = viewer.value;
   viewer.value = null;
   if (current === null) return;
@@ -162,29 +178,104 @@ function openLocation(item: FsSearchResult): void {
   void navigateTo({ path: explorerLink(segmentsOf(item.dir)), query: { sel: item.name } });
 }
 
+/** Primer resultado de una operación de un solo elemento; si falló, lo dice y devuelve null. */
+function single(response: BatchResponse): { path: string; name: string } | null {
+  const done = response.results[0];
+  if (done !== undefined && done.ok) return done;
+  toast(done === undefined ? t('ui.couldNotComplete') : localizeServerError(done.code, done.message), { tone: 'danger' });
+  return null;
+}
+const showError = (error: unknown): number => toast(error instanceof ApiError ? error.message : t('ui.couldNotComplete'), { tone: 'danger' });
+
+async function restore(id: string): Promise<void> {
+  try {
+    if (single(await api<BatchResponse>('/trash/restore', { method: 'POST', body: { ids: [id] } })) === null) return;
+    void favorites.refresh();
+    await run();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+/** A la papelera, con «Deshacer». true si se movió. */
+async function trash(path: string, name: string): Promise<boolean> {
+  try {
+    const done = single(await api<BatchResponse>('/fs/trash', { method: 'POST', body: { paths: [path] }, timeoutMs: 0 }));
+    if (done === null) return false;
+    const id = done.path.startsWith('trash:') ? done.path.slice(6) : null;
+    toast(t('explorer.trashed', { n: 1, name }), {
+      tone: 'ok',
+      ...(id === null ? {} : { action: { label: t('explorer.undo'), run: () => void restore(id) } }),
+    });
+    void favorites.refresh();
+    return true;
+  } catch (error) {
+    showError(error);
+    return false;
+  }
+}
+/** Fuera de la lista el elemento y, si era una carpeta, lo que había dentro. */
+function forget(path: string): void {
+  results.value = results.value.filter((item) => item.path !== path && !item.path.startsWith(`${path}/`));
+}
+
 async function trashFromViewer(entry: FsEntry): Promise<void> {
   if (viewer.value === null) return;
-  const path = viewer.value.dir === '/' ? `/${entry.name}` : `${viewer.value.dir}/${entry.name}`;
-  try {
-    const response = await api<BatchResponse>('/fs/trash', { method: 'POST', body: { paths: [path] }, timeoutMs: 0 });
-    const done = response.results[0];
-    if (done === undefined || !done.ok) {
-      toast(done !== undefined && !done.ok ? localizeServerError(done.code, done.message) : t('search.failed'), { tone: 'danger' });
-      return;
-    }
-    const id = done.path.startsWith('trash:') ? done.path.slice(6) : null;
-    toast(t('explorer.trashed', { n: 1, name: entry.name }), {
-      tone: 'ok',
-      ...(id === null ? {} : { action: { label: t('explorer.undo'), run: () => void api('/trash/restore', { method: 'POST', body: { ids: [id] } }).then(run) } }),
-    });
-    // Como en la carpeta: se pasa al archivo siguiente.
+  const { dir } = viewer.value;
+  const path = dir === '/' ? `/${entry.name}` : `${dir}/${entry.name}`;
+  if (!(await trash(path, entry.name))) return;
+  // Como en la carpeta: se pasa al archivo siguiente (si el visor sigue abierto en él).
+  if (viewer.value?.dir === dir && viewer.value.name === entry.name) {
     const remaining = viewerItems.value.filter((item) => item.name !== entry.name);
     const at = Math.min(Math.max(0, viewerIndex.value), remaining.length - 1);
-    viewer.value = remaining[at] === undefined ? null : { dir: viewer.value.dir, name: remaining[at].name };
-    results.value = results.value.filter((item) => item.path !== path);
+    viewer.value = remaining[at] === undefined ? null : { dir, name: remaining[at].name };
+  }
+  forget(path);
+}
+
+async function trashItem(item: FsSearchResult): Promise<void> {
+  if (await trash(item.path, item.name)) forget(item.path);
+}
+
+async function renameItem(item: FsSearchResult): Promise<void> {
+  const name = await promptDialog({
+    title: item.type === 'dir' ? t('explorer.renameFolder') : t('explorer.renameFile'),
+    label: t('explorer.newNameLabel'),
+    value: item.name,
+    selectLength: baseNameLength(item.name, item.type === 'dir'),
+    confirm: t('explorer.rename'),
+    submit: async (value) => {
+      if (value !== item.name) await api('/fs/rename', { method: 'POST', body: { path: item.path, name: value } });
+    },
+  });
+  if (name === null || name === item.name) return;
+  void favorites.refresh();
+  await run();
+}
+
+async function moveItem(item: FsSearchResult): Promise<void> {
+  const destination = await pickFolder({
+    title: t('explorer.moveTitle', { n: 1, name: item.name }),
+    confirm: t('explorer.moveHere'),
+    start: item.dir,
+    forbidden: item.type === 'dir' ? [item.path] : [],
+  });
+  if (destination === null) return;
+  if (destination === item.dir) {
+    toast(t('explorer.alreadyHere'), { tone: 'info' });
+    return;
+  }
+  const busy = toast(t('explorer.moving'), { busy: true });
+  try {
+    const done = single(await api<BatchResponse>('/fs/move', { method: 'POST', body: { paths: [item.path], destination }, timeoutMs: 0 }));
+    if (done === null) return;
+    toast(t('explorer.transferDone', { n: 1, name: done.name, mode: 'move', dest: destination === '/' ? t('common.files') : (destination.split('/').pop() ?? '') }), { tone: 'ok' });
     void favorites.refresh();
+    await run();
   } catch (error) {
-    toast(error instanceof ApiError ? error.message : t('search.failed'), { tone: 'danger' });
+    showError(error);
+  } finally {
+    dismissToast(busy);
   }
 }
 
@@ -203,6 +294,7 @@ async function copyLink(item: FsSearchResult): Promise<void> {
 
 function menu(item: FsSearchResult): MenuItem[] {
   const fav = favorites.isFavorite(item.path);
+  const w = !storage.writable.value;
   return [
     { label: item.type === 'dir' ? t('explorer.open') : VIEWER_LABEL[viewerKind(item.name)], icon: item.type === 'dir' ? 'folder' : 'eye', run: () => open(item) },
     { label: t('search.openLocation', { name: segmentsOf(item.dir).at(-1) ?? t('common.files') }), icon: 'folder', run: () => openLocation(item) },
@@ -214,6 +306,9 @@ function menu(item: FsSearchResult): MenuItem[] {
     },
     { label: t('explorer.copyLink'), icon: 'link', run: () => void copyLink(item) },
     { label: fav ? t('favorites.remove') : t('favorites.add'), icon: fav ? 'star-off' : 'star', run: () => void favorites.toggle([{ path: item.path, type: item.type }]) },
+    { label: t('explorer.moveTo'), icon: 'move', disabled: w, hint: t('explorer.noWrite'), separator: true, run: () => void moveItem(item) },
+    { label: t('explorer.rename'), icon: 'edit', shortcut: 'F2', disabled: w, hint: t('explorer.noWrite'), run: () => void renameItem(item) },
+    { label: t('explorer.moveToTrash'), icon: 'trash', shortcut: t('explorer.keyDelete'), danger: true, disabled: w, hint: t('explorer.noWrite'), separator: true, run: () => void trashItem(item) },
   ];
 }
 
@@ -244,6 +339,8 @@ function onRowKey(event: KeyboardEvent, item: FsSearchResult): void {
     else list[at - 1]?.focus();
   } else if (event.key === 'Home') list[0]?.focus();
   else if (event.key === 'End') list.at(-1)?.focus();
+  else if (event.key === 'F2' && storage.writable.value) void renameItem(item);
+  else if (event.key === 'Delete' && !event.shiftKey && storage.writable.value) void trashItem(item);
   else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) openMenuFor(event, menu(item), item.name);
   else return;
   event.preventDefault();

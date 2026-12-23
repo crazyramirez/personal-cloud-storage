@@ -49,20 +49,30 @@ for (const [file, module] of Object.entries(base)) {
     for (const [key, value] of Object.entries(module.default[lang])) TABLES[lang].set(`${namespace}.${key}`, value);
   }
 }
-// Los ficheros «_*.ts» de cada idioma no son espacios de mensajes (p. ej. _server.ts).
-const extra = import.meta.glob<{ default: MessageTable }>(['../i18n/*/*.ts', '!../i18n/*/_*.ts'], { eager: true });
-for (const [file, module] of Object.entries(extra)) {
-  const match = /\/i18n\/([^/]+)\/([^/_][^/]*)\.ts$/.exec(file);
-  if (match === null || !isLocale(match[1])) continue;
-  for (const [key, value] of Object.entries(module.default)) TABLES[match[1]].set(`${match[2]}.${key}`, value);
-}
 
-// Textos exactos del servidor en los idiomas adicionales: app/i18n/<idioma>/_server.ts
-// (español exacto → idioma). Los usa server-text.ts; aquí para que ese fichero siga cargándose en Node.
+// Los demás idiomas se descargan solo si se usan (app/i18n/<idioma>/_all.ts, un fragmento cada uno):
+// quien usa la app en español o inglés no carga los otros cinco. Incluyen los textos exactos del
+// servidor (_server.ts: español exacto → idioma), que usa server-text.ts.
 const SERVER: Partial<Record<Locale, Record<string, string>>> = {};
-for (const [file, module] of Object.entries(import.meta.glob<{ default: Record<string, string> }>('../i18n/*/_server.ts', { eager: true }))) {
-  const lang = /\/i18n\/([^/]+)\/_server\.ts$/.exec(file)?.[1];
-  if (isLocale(lang)) SERVER[lang] = module.default;
+const loaders = import.meta.glob<{ messages: Record<string, MessageTable>; server: Record<string, string> }>('../i18n/*/_all.ts');
+const ready = new Set<Locale>(['es', 'en']);
+
+/** Descarga un idioma si aún no está. false: no se pudo (sin red); se sigue en inglés. */
+async function ensureLocale(lang: Locale): Promise<boolean> {
+  if (ready.has(lang)) return true;
+  const load = loaders[`../i18n/${lang}/_all.ts`];
+  if (load === undefined) return false;
+  try {
+    const { messages, server } = await load();
+    for (const [namespace, table] of Object.entries(messages)) {
+      for (const [key, value] of Object.entries(table)) TABLES[lang].set(`${namespace}.${key}`, value);
+    }
+    SERVER[lang] = server;
+    ready.add(lang);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Traducciones exactas de textos del servidor para un idioma adicional (si las hay). */
@@ -90,7 +100,22 @@ function readPreference(): LocalePreference {
 }
 
 export const localePreference = ref<LocalePreference>(readPreference());
-export const locale = ref<Locale>(localePreference.value === 'system' ? browserLocale() : localePreference.value);
+const wantedLocale = (): Locale => (localePreference.value === 'system' ? browserLocale() : localePreference.value);
+/** Idioma en uso: siempre uno ya cargado (si no, los textos saldrían un instante en inglés). */
+export const locale = ref<Locale>(ready.has(wantedLocale()) ? wantedLocale() : 'en');
+
+/** Carga el idioma elegido antes del primer pintado (plugins/app.client.ts). */
+export async function startLocale(): Promise<void> {
+  await applyLocale();
+}
+
+async function applyLocale(): Promise<void> {
+  const lang = wantedLocale();
+  await ensureLocale(lang);
+  if (lang !== wantedLocale()) return; // se eligió otro mientras se descargaba
+  locale.value = ready.has(lang) ? lang : 'en';
+  applyDocument();
+}
 
 /** Etiqueta BCP 47 para Intl: la del navegador si es del mismo idioma (es-MX, en-GB...). */
 export function intlLocale(): string {
@@ -109,14 +134,13 @@ function applyDocument(): void {
 
 export function setLocalePreference(preference: LocalePreference): void {
   localePreference.value = preference;
-  locale.value = preference === 'system' ? browserLocale() : preference;
   try {
     if (preference === 'system') localStorage.removeItem(KEY);
     else localStorage.setItem(KEY, preference);
   } catch {
     // Sin almacenamiento: vale para esta sesión.
   }
-  applyDocument();
+  void applyLocale();
 }
 
 if (import.meta.client) {

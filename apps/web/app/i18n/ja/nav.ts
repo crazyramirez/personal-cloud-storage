@@ -15,5 +15,8 @@ export default {
   lightTheme: 'ライトテーマに切り替え',
   darkTheme: 'ダークテーマに切り替え',
   signOut: 'サインアウト',
+  signOutBusyTitle: 'サインアウトしてアップロードを破棄しますか？',
+  signOutBusyMessage: '未完了のアップロードが {n} 件あります。今サインアウトすると破棄されます。',
+  signOutFailed: 'サインアウトできませんでした。サーバーが応答しません。この端末ではまだサインインしたままです。',
   tagline: 'あなたのディスクに、あなたのクラウドを',
 } satisfies Translation<typeof source>;

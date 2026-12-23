@@ -47,7 +47,17 @@ async function load(): Promise<void> {
 }
 
 onMounted(load);
-watch(completedTick, () => void load());
+// Una vez por tanda de subidas, no una por archivo.
+let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+watch(completedTick, () => {
+  refreshTimer ??= setTimeout(() => {
+    refreshTimer = null;
+    void load();
+  }, 2000);
+});
+onBeforeUnmount(() => {
+  if (refreshTimer !== null) clearTimeout(refreshTimer);
+});
 watch(storage.readable, (now, before) => {
   if (now && !before) void load();
 });

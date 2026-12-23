@@ -9,7 +9,7 @@
   --surface: #ffffff;
   --surface-2: #f1f3f6;
   --border: #e3e6eb;
-  --border-strong: #8e97a5;
+  --border-strong: #848d9b;
   --scrollbar: rgb(20 23 28 / 20%);
   --scrollbar-hover: rgb(20 23 28 / 38%);
   --text: #14171c;
@@ -40,7 +40,7 @@
   --surface: #161a21;
   --surface-2: #1e232c;
   --border: #2a303b;
-  --border-strong: #4a5262;
+  --border-strong: #697386;
   --scrollbar: rgb(236 238 242 / 18%);
   --scrollbar-hover: rgb(236 238 242 / 34%);
   --text: #e8ebf0;
@@ -72,7 +72,7 @@
     --surface: #161a21;
     --surface-2: #1e232c;
     --border: #2a303b;
-    --border-strong: #4a5262;
+    --border-strong: #697386;
     --scrollbar: rgb(236 238 242 / 18%);
     --scrollbar-hover: rgb(236 238 242 / 34%);
     --text: #e8ebf0;

@@ -8,6 +8,8 @@ export default {
   close: 'Uploads schließen',
   pauseAll: 'Alle pausieren',
   resumeAll: 'Alle fortsetzen',
+  retryAll: 'Alle erneut versuchen',
+  moreItems: 'Und {n} weitere in der Warteschlange',
   globalProgress: 'Gesamtfortschritt',
   summaryNone: 'Keine laufenden Uploads',
   summaryAllPaused: 'Alle pausiert',
@@ -37,5 +39,7 @@ export default {
   waitNetwork: 'Keine Verbindung zum Server. Wird automatisch erneut versucht.',
   waitTimeout: 'Der Server antwortet langsam. Wird automatisch erneut versucht.',
   waitBusy: 'Der Server ist ausgelastet. Wird automatisch erneut versucht.',
+  waitSession: 'Ihre Sitzung ist abgelaufen. Der Upload läuft weiter, sobald Sie sich wieder anmelden.',
+  fileUnreadable: 'Diese Datei kann auf Ihrem Gerät nicht mehr gelesen werden: Sie wurde verschoben, gelöscht oder geändert. Fügen Sie sie erneut hinzu.',
   unknownError: 'Unbekannter Fehler',
 } satisfies Translation<typeof source>;

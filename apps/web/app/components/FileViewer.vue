@@ -113,8 +113,13 @@ function formatTime(seconds: number): string {
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
 }
 
+/** Lo que se está pidiendo para el archivo abierto: al pasar a otro (o cerrar) se cancela, también en la Pi. */
+let requests: AbortController | null = null;
+
 async function prepare(): Promise<void> {
   const run = ++generation;
+  requests?.abort();
+  const { signal } = (requests = new AbortController());
   error.value = '';
   text.value = '';
   textTruncated.value = false;
@@ -132,7 +137,7 @@ async function prepare(): Promise<void> {
   try {
     if (kind.value === 'text') {
       loading.value = true;
-      const response = await apiResponse(`/fs/download`, { query: { path: path.value, inline: '1' }, headers: { range: `bytes=0-${TEXT_LIMIT - 1}` } });
+      const response = await apiResponse(`/fs/download`, { query: { path: path.value, inline: '1' }, headers: { range: `bytes=0-${TEXT_LIMIT - 1}` }, signal });
       const buffer = await response.arrayBuffer();
       if (run !== generation) return;
       text.value = new TextDecoder('utf-8', { fatal: false }).decode(buffer);
@@ -141,7 +146,7 @@ async function prepare(): Promise<void> {
       loading.value = true;
       const url = documentPdfUrl(path.value);
       // Primero se genera (la Pi lo guarda en caché); si falla, se muestra el motivo.
-      const response = await fetch(url, { credentials: 'same-origin' });
+      const response = await fetch(url, { credentials: 'same-origin', signal });
       if (!response.ok) {
         const body = (await response.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null;
         throw new Error(body?.error?.message ? localizeServerError(body.error.code ?? '', body.error.message) : t('viewer.convertFailed'));
@@ -152,7 +157,7 @@ async function prepare(): Promise<void> {
     } else if (kind.value === 'video' || kind.value === 'audio') {
       loading.value = true;
       try {
-        media.value = await api<MediaInfoResponse>('/media/info', { query: { path: path.value } });
+        media.value = await api<MediaInfoResponse>('/media/info', { query: { path: path.value }, signal });
       } catch {
         media.value = null; // sin ffmpeg: se intenta la reproducción directa
       }
@@ -368,6 +373,8 @@ onMounted(() => {
   document.documentElement.style.overflow = 'hidden';
 });
 onBeforeUnmount(() => {
+  generation += 1;
+  requests?.abort();
   cancelAnimationFrame(anchorFrame);
   window.removeEventListener('keydown', onKey);
   window.removeEventListener('resize', measureStage);

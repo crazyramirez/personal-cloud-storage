@@ -64,7 +64,7 @@ async function submit(): Promise<void> {
           class="input"
           :type="options.inputType ?? 'text'"
           :maxlength="options.inputType === 'password' ? 1024 : 255"
-          :autocomplete="options.inputType === 'password' ? 'new-password' : 'off'"
+          :autocomplete="options.inputType === 'password' ? (options.autocomplete ?? 'new-password') : 'off'"
           autocapitalize="off"
           spellcheck="false"
           enterkeyhint="done"

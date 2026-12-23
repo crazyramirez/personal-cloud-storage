@@ -15,5 +15,8 @@ export default {
   lightTheme: '切换到浅色主题',
   darkTheme: '切换到深色主题',
   signOut: '退出登录',
+  signOutBusyTitle: '退出并放弃上传？',
+  signOutBusyMessage: '还有 {n} 个上传未完成。如果现在退出，它们将被放弃。',
+  signOutFailed: '无法退出登录：服务器没有响应。此设备上仍处于登录状态。',
   tagline: '你的云，存在你自己的磁盘上',
 } satisfies Translation<typeof source>;

@@ -51,6 +51,19 @@ const passkeysSupportedHere = ref(false);
 const platformAvailable = ref(false);
 const passkeyBusy = ref(false);
 
+/** Pide la contraseña propia: la exige el servidor en todo lo que da acceso permanente a la nube. */
+function askPassword(submit?: (value: string) => Promise<void>): Promise<string | null> {
+  return promptDialog({
+    title: t('settings.confirmPassword'),
+    label: t('settings.currentPassword'),
+    confirm: t('settings.continue'),
+    inputType: 'password',
+    autocomplete: 'current-password',
+    help: t('settings.confirmPasswordHelp'),
+    submit,
+  });
+}
+
 function showError(error: unknown, fallback: string): void {
   toast(error instanceof ApiError ? error.message : fallback, { tone: 'danger' });
 }
@@ -67,7 +80,7 @@ async function addPasskey(): Promise<void> {
   const name = await promptDialog({ title: t('settings.newPasskey'), label: t('settings.passkeyNameLabel'), value: suggestedPasskeyName(), confirm: t('settings.continue'), help: t('settings.passkeyNameHelp') });
   if (name === null) return;
   // Por seguridad se confirma la contraseña: con una sesión robada no se puede añadir una llave.
-  const password = await promptDialog({ title: t('settings.confirmPassword'), label: t('settings.currentPassword'), confirm: t('settings.continue'), inputType: 'password', help: t('settings.confirmPasswordHelp') });
+  const password = await askPassword();
   if (password === null) return;
   passkeyBusy.value = true;
   try {
@@ -152,7 +165,11 @@ async function loadUsers(): Promise<void> {
 async function addUser(): Promise<void> {
   userError.value = '';
   try {
-    await api('/users', { method: 'POST', body: newUser.value });
+    // Un error (contraseña mal, nombre repetido) se ve en el propio diálogo y se puede corregir.
+    const confirmed = await askPassword(async (currentPassword) => {
+      await api('/users', { method: 'POST', body: { ...newUser.value, currentPassword } });
+    });
+    if (confirmed === null) return;
     toast(t('settings.userCreated', { name: newUser.value.username }), { tone: 'ok' });
     newUser.value = { username: '', password: '', role: 'user' };
     await loadUsers();
@@ -162,17 +179,19 @@ async function addUser(): Promise<void> {
 }
 
 async function resetPassword(item: UserView): Promise<void> {
-  await promptDialog({
+  const password = await promptDialog({
     title: t('settings.resetPasswordTitle', { name: item.username }),
     label: t('settings.resetPasswordLabel'),
     confirm: t('common.save'),
     help: t('settings.resetPasswordHelp'),
     inputType: 'password',
     validate: (value) => (value.length < 12 ? t('settings.minLength') : null),
-    submit: async (value) => {
-      await api(`/users/${item.id}/password`, { method: 'POST', body: { password: value } });
-    },
   });
+  if (password === null) return;
+  const confirmed = await askPassword(async (currentPassword) => {
+    await api(`/users/${item.id}/password`, { method: 'POST', body: { password, currentPassword } });
+  });
+  if (confirmed !== null) toast(t('settings.passwordChanged'), { tone: 'ok' });
 }
 
 async function removeUser(item: UserView): Promise<void> {
@@ -295,7 +314,8 @@ async function installApp(): Promise<void> {
                   <strong>{{ item.username }}</strong>
                   <span class="muted small">{{ item.role === 'owner' ? t('settings.owner') : t('settings.user') }} · {{ t('settings.keyCount', { n: item.passkeys }) }} · {{ t('settings.since', { date: formatDate(item.createdAt) }) }}</span>
                 </span>
-                <button type="button" class="btn" @click="resetPassword(item)">{{ t('settings.password') }}</button>
+                <!-- La propia se cambia en «Contraseña», que además pide la actual. -->
+                <button v-if="item.username !== session.user.value?.username" type="button" class="btn" @click="resetPassword(item)">{{ t('settings.password') }}</button>
                 <button v-if="item.username !== session.user.value?.username" type="button" class="btn btn-icon" :aria-label="t('settings.removeUser')" @click="removeUser(item)"><AppIcon name="trash" /></button>
               </li>
             </ul>
