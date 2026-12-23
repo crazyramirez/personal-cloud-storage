@@ -99,7 +99,18 @@ sudo bash /opt/pcloud/current/deploy/linux/setup/pcloud-deploy-release.sh activa
 
 `pack-release.sh` compila la web en el ordenador de desarrollo (el servidor no compila nada) y la incluye en el paquete.
 
-`install` verifica el `manifest.sha256` y rechaza rutas `..` antes de extraer. Instala dependencias sin scripts, **ejecuta los tests en el servidor como `pcloud`** y solo si pasan cambia `/opt/pcloud/current` de forma atómica. Después reinicia `pcloud.service` y espera a que la API responda **con la release nueva**; si no responde en 30 s, vuelve sola a la anterior. Conserva las 5 releases más recientes. `rollback` y `activate` también reinician el servicio y comprueban la respuesta.
+`install` verifica el `manifest.sha256` y rechaza rutas `..` antes de extraer. Instala dependencias sin scripts, **ejecuta los tests en el servidor como `pcloud`** y solo si pasan cambia `/opt/pcloud/current` de forma atómica. Después reinicia `pcloud.service` y espera a que la API responda **con la release nueva**; si no responde en 30 s, vuelve sola a la anterior. Conserva las 5 releases más recientes. `rollback` y `activate` también reinician el servicio y comprueban la respuesta. La unidad `pcloud.service` cambia junto con la release (la anterior queda en `/etc/systemd/system/pcloud.service.anterior`).
+
+**Base de datos al volver atrás** ([ADR-0037](adr/0037-despliegue-con-menos-confianza-y-vuelta-atras.md)): una release no abre una base de datos migrada por otra más nueva. Antes de migrar se guarda una copia en `/var/lib/pcloud/snapshots-db/`.
+
+- Si `install` falla, la copia se restaura sola.
+- Con `rollback` o `activate`, si hace falta restaurarla, no se cambia nada y se pide confirmarlo:
+
+  ```bash
+  sudo bash /opt/pcloud/current/deploy/linux/setup/pcloud-deploy-release.sh rollback --restore-db
+  ```
+
+  Se pierde lo cambiado después en cuentas, enlaces y favoritos (los archivos no). La base nueva queda al lado, con el nombre `….posterior-<fecha>`.
 
 Caddy sirve la web desde `/opt/pcloud/current`, así que el cambio de release la actualiza sin reiniciar Caddy.
 
@@ -319,6 +330,7 @@ Diseño: [ADR-0017](adr/0017-copia-de-seguridad-disco-externo.md). Lo prepara el
 
 - **Uso:** conectar un disco USB en exFAT o NTFS → la web ofrece asignarlo (escribe `.pcloud-backup/backup-id`; no borra nada) → «Sincronizar ahora». Con «Sincronizar automáticamente», conectar basta. Al terminar se desmonta solo.
 - **En el disco de copia:** `Personal Cloud Storage/` (espejo de la nube), `.pcloud-backup/archivo/<fecha>/` (lo borrado o sustituido, caduca a los 90 días por defecto) y `.pcloud-backup/informes/<fecha>.json`.
+- **Archivos ilegibles:** si algo de la nube no se puede leer (un sector dañado), la copia sigue con el resto, conserva lo que ya hubiera de ello y termina con avisos. Mira el informe: esos archivos están dañados en la nube.
 - **Restaurar:** conectar el disco a cualquier PC y copiar desde `Personal Cloud Storage/` (o desde el archivo, por fecha).
 - **Estado:** `systemctl status pcloud-backup-agent.path`, `journalctl -u pcloud-backup-agent -n 30`, `findmnt /srv/pcloud-backup`.
 - **Desmontar a mano** (si la web no puede): `sudo umount /srv/pcloud-backup`. Comprobar la protección: `bash /opt/pcloud/current/deploy/linux/setup/pcloud-mountpoint-guard.sh check --mountpoint /srv/pcloud-backup`.
@@ -354,9 +366,10 @@ Ver [ADR-0020](adr/0020-reiniciar-apagar-desde-la-web.md). Ajustes → «Reinici
 
 ## 8 quinquies. Carpeta de red para copias de los ordenadores (SMB, opcional)
 
-Ver [ADR-0021](adr/0021-carpeta-de-red-smb.md), [ADR-0022](adr/0022-emparejar-ordenadores-con-codigo.md), [ADR-0023](adr/0023-carpeta-dev-backup-studio.md) y [ADR-0024](adr/0024-recientes-de-la-carpeta-de-red.md). Comparte por SMB solo la carpeta `DEV_Backup_Studio` de la nube para que los ordenadores de casa hagan su copia de seguridad en ella (por ejemplo con DEV Backup Studio). `install.sh` no la activa.
+Ver [ADR-0021](adr/0021-carpeta-de-red-smb.md), [ADR-0022](adr/0022-emparejar-ordenadores-con-codigo.md), [ADR-0023](adr/0023-carpeta-dev-backup-studio.md) y [ADR-0024](adr/0024-recientes-de-la-carpeta-de-red.md). Comparte por SMB solo la carpeta `DEV_Backup_Studio` de la nube para que los ordenadores de casa hagan su copia de seguridad en ella (por ejemplo con DEV Backup Studio). `install.sh` no la activa por su cuenta.
 
-- **Activar:** con el disco conectado y la web funcionando, `sudo bash /opt/pcloud/current/deploy/linux/setup/pcloud-install-smb.sh --execute`. Guarda la credencial en `/etc/pcloud/smb.json` (root:pcloud 0640) y anuncia la nube en la red (`/etc/avahi/services/pcloud.service`).
+- **Activar:** con el disco conectado y la web funcionando, `sudo bash /opt/pcloud/current/deploy/linux/setup/pcloud-install-smb.sh --execute`. Guarda la credencial en `/etc/pcloud/smb.json` (root:pcloud 0640) y anuncia la nube en la red (`/etc/avahi/services/pcloud.service`). Una vez activada, `install.sh` la mantiene al día en cada actualización.
+- **Siempre cifrada:** el servidor exige SMB3 con cifrado y firma ([ADR-0037](adr/0037-despliegue-con-menos-confianza-y-vuelta-atras.md)). Vale cualquier Windows 8 o macOS 10.10 en adelante; un equipo más antiguo no puede conectarse. Comprobar: `sudo smbstatus` muestra `AES` en la columna *Encryption*.
 - **Conectar un ordenador (lo normal):** en la web, Ajustes → «Copias de tus ordenadores» → «Conectar un ordenador». En DEV Backup Studio, «Conectar con mi nube…» → escribe el código de 6 cifras. La app encuentra la nube sola, guarda la credencial en el sistema y pone el destino `\\<host>.local\DEV_Backup_Studio\<equipo>`. El código caduca a los 10 minutos y sirve una vez.
 - **A mano, en Windows:** Explorador → *Este equipo* → *Conectar unidad de red* → `\\<host>.local\DEV_Backup_Studio`, con el usuario `pcloud-smb` y la contraseña de `sudo cat /etc/pcloud/smb.json`.
 - **A mano, en macOS:** Finder → *Ir* → *Conectarse al servidor* → `smb://<host>.local/DEV_Backup_Studio`.

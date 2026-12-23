@@ -37,6 +37,8 @@ Formato: Contexto → Decisión → Consecuencias → Alternativas. Un ADR acept
 | [0033](0033-descargas-zip-con-progreso.md) | Descargas ZIP en dos fases (preparar y descargar), con el progreso siempre a la vista | Aceptado |
 | [0034](0034-cortes-de-luz-red-y-alimentacion.md) | Cortes de luz: la red se repara sola al arrancar y la tensión baja queda a la vista (también tras reiniciar) | Aceptado |
 | [0035](0035-menos-escrituras-en-la-tarjeta.md) | Menos escrituras en la tarjeta del sistema: swap solo en zram, registro vaciado cada minuto, disco que se para menos (opcional) y sin overlay de solo lectura | Aceptado |
+| [0036](0036-revision-de-seguridad-y-robustez.md) | Revisión de seguridad y robustez: descargas de invitados, contraseña para dar acceso, lo ilegible no es ausente, índice con los renombrados de la carpeta de red | Aceptado |
+| [0037](0037-despliegue-con-menos-confianza-y-vuelta-atras.md) | Despliegue: los agentes no se fían del servicio, vuelta atrás con la base de datos, Samba siempre cifrado | Aceptado |
 
 ## Pendientes
 
