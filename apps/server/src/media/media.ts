@@ -208,7 +208,7 @@ export async function detectTools(): Promise<MediaTools> {
 /** Limita cuántas conversiones pesadas se ejecutan a la vez (la Pi tiene 4 núcleos). */
 export class Limiter {
   #active = 0;
-  readonly #queue: Array<() => void> = [];
+  readonly #queue = new Set<() => void>();
   readonly #max: number;
 
   constructor(max: number) {
@@ -219,15 +219,45 @@ export class Limiter {
     return this.#active;
   }
 
-  async run<T>(task: () => Promise<T>): Promise<T> {
-    if (this.#active >= this.#max) await new Promise<void>((resolve) => this.#queue.push(resolve));
-    this.#active += 1;
+  /** Si `signal` se aborta mientras espera plaza, deja la cola sin llegar a ejecutarse. */
+  async run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (this.#active < this.#max) this.#active += 1;
+    else await this.#turn(signal);
     try {
       return await task();
     } finally {
-      this.#active -= 1;
-      this.#queue.shift()?.();
+      this.#release();
     }
+  }
+
+  /** Espera a que otra tarea le ceda su plaza (ya contada en `#active`). */
+  #turn(signal: AbortSignal | undefined): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const start = (): void => {
+        signal?.removeEventListener('abort', leave);
+        resolve();
+      };
+      const leave = (): void => {
+        this.#queue.delete(start);
+        reject(new AppError('CONFLICT', 'La petición se canceló antes de empezar'));
+      };
+      if (signal?.aborted === true) {
+        leave();
+        return;
+      }
+      this.#queue.add(start);
+      signal?.addEventListener('abort', leave, { once: true });
+    });
+  }
+
+  #release(): void {
+    const next = this.#queue.values().next().value;
+    if (next === undefined) {
+      this.#active -= 1;
+      return;
+    }
+    this.#queue.delete(next);
+    next();
   }
 
   /** Ocupa una plaza sin esperar; null si no hay libre. */
@@ -238,8 +268,7 @@ export class Limiter {
     return () => {
       if (released) return;
       released = true;
-      this.#active -= 1;
-      this.#queue.shift()?.();
+      this.#release();
     };
   }
 }
@@ -389,8 +418,10 @@ export async function readCached(cacheDir: string, kind: string, key: string, ex
   try {
     const info = await stat(file);
     if (!info.isFile()) return null;
+    // atime = último uso (para podar). Basta con el día: anotarlo en cada visita escribiría en el
+    // disco solo por mirar fotos, y un corte de luz lo pillaría sin desmontar bien.
     const now = new Date();
-    await utimes(file, now, info.mtime).catch(() => undefined); // atime = último uso (para podar)
+    if (Math.abs(now.getTime() - info.atimeMs) > 24 * 60 * 60 * 1000) await utimes(file, now, info.mtime).catch(() => undefined);
     return { file, size: info.size };
   } catch {
     return null;
@@ -440,6 +471,7 @@ export async function pruneCache(cacheDir: string, maxBytes: number): Promise<nu
       files.push({ file, size: info.size, used: Math.max(info.atimeMs, info.mtimeMs) });
     }
   }
+  await sweepAbandoned(cacheDir);
   let total = files.reduce((sum, item) => sum + item.size, 0);
   let removed = 0;
   files.sort((a, b) => a.used - b.used);
@@ -450,6 +482,24 @@ export async function pruneCache(cacheDir: string, maxBytes: number): Promise<nu
     removed += 1;
   }
   return removed;
+}
+
+/** Restos de más de un día de trabajos que cortó un reinicio (conversiones, índice de búsqueda). */
+async function sweepAbandoned(cacheDir: string): Promise<void> {
+  const old = async (file: string): Promise<boolean> => {
+    const info = await stat(file).catch(() => null);
+    return info !== null && Date.now() - info.mtimeMs > 86_400_000;
+  };
+  const work = path.join(cacheDir, 'work');
+  for (const name of await readdir(work).catch(() => [] as string[])) {
+    const dir = path.join(work, name);
+    if (/^[0-9a-f-]{36}$/.test(name) && (await old(dir))) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+  const search = path.join(cacheDir, 'search');
+  for (const name of await readdir(search).catch(() => [] as string[])) {
+    const file = path.join(search, name);
+    if (/^index-v\d+\.json\.\d+\.tmp$/.test(name) && (await old(file))) await unlink(file).catch(() => undefined);
+  }
 }
 
 // ── Conversores ─────────────────────────────────────────────────────────────────────────────

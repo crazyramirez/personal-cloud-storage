@@ -213,4 +213,19 @@ export const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 8,
+    name: 'renombrados por la carpeta de red',
+    sql: `
+      -- Origen y destino de lo que se renombra o se mueve por la carpeta de red (ADR-0036): con
+      -- ellos el índice de búsqueda traslada la carpeta sin volver a recorrer el disco. Acotada.
+      CREATE TABLE smb_renames (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        from_path TEXT NOT NULL,
+        to_path   TEXT NOT NULL,
+        at        TEXT NOT NULL
+      );
+      CREATE INDEX smb_renames_at ON smb_renames(at);
+    `,
+  },
 ];

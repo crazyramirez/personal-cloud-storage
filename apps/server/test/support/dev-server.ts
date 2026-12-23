@@ -92,6 +92,10 @@ const backup = new BackupService({
   mountpoint: backupDir,
   sourceRoot: harness.dataRoot,
   sourceReady: () => harness.gate.state === 'READY' || harness.gate.state === 'READ_ONLY',
+  openSource: async () => {
+    const lease = await harness.gate.assertReadableVolume();
+    return () => harness.gate.revalidate(lease);
+  },
   verifyMount: async () => mounted && simulated.length > 0,
   flush: async () => {
     if (slowMs > 0) await new Promise((resolve) => setTimeout(resolve, slowMs));

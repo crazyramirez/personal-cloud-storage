@@ -153,6 +153,33 @@ describe('FsOperations', () => {
       assert.deepEqual(await readdir(data('Documentos')), []);
     });
 
+    it('una copia larga no retiene la cola: mientras tanto se puede crear, y recover() no la descarta', async () => {
+      for (let i = 0; i < 40; i++) await writeFile(data('Fotos', `f${i}.bin`), randomBytes(200_000));
+      const order: string[] = [];
+      const copying = ops.copy(['/Fotos'], '/Documentos').then((results) => {
+        order.push('copia');
+        return results;
+      });
+      while (!(await readdir(h.stagingDir)).some((name) => name.endsWith('.copy'))) await new Promise((resolve) => setImmediate(resolve));
+      await ops.createFile('/', 'mientras.txt').then(() => order.push('archivo'));
+      await ops.recover(); // p. ej. el disco vuelve a READY con la copia en marcha
+      assert.deepEqual(okPaths(await copying), ['/Documentos/Fotos']);
+      assert.deepEqual(order, ['archivo', 'copia']);
+      assert.deepEqual(await snapshot(data('Documentos', 'Fotos')), await snapshot(data('Fotos')));
+      assert.deepEqual(await readdir(h.stagingDir), []);
+    });
+
+    it('si el original desaparece durante la copia, no queda nada a medias', async () => {
+      for (let i = 0; i < 40; i++) await writeFile(data('Fotos', `f${i}.bin`), randomBytes(200_000));
+      const copying = ops.copy(['/Fotos'], '/Documentos');
+      while (!(await readdir(h.stagingDir)).some((name) => name.endsWith('.copy'))) await new Promise((resolve) => setImmediate(resolve));
+      const trashed = await ops.trash(['/Fotos'], null);
+      const [copied] = await copying;
+      // En Windows (pruebas) un archivo abierto impide el rename: entonces termina la copia.
+      if (trashed[0]?.ok === true) assert.equal(copied?.ok, false);
+      assert.deepEqual(await readdir(h.stagingDir), []);
+    });
+
     it('recover() descarta copias interrumpidas en staging sin tocar los datos', async () => {
       await mkdir(path.join(h.stagingDir, 'x.copy', 'sub'), { recursive: true });
       await writeFile(path.join(h.stagingDir, 'x.copy', 'sub', 'a.bin'), 'parcial');
@@ -208,6 +235,18 @@ describe('FsOperations', () => {
       assert.ok((await readdir(h.dataRoot)).includes('Fotos'), 'los datos fuera de la papelera siguen ahí');
     });
 
+    it('si falla un elemento, los demás se borran igual y el error se dice', async () => {
+      const ops = h.operations();
+      await ops.trash(['/informe.pdf', '/Fotos/portada.png'], 1);
+      const [first, second] = (await ops.listTrash()).entries.map((entry) => entry.id);
+      const blocked = path.join(h.stagingDir, `${second ?? ''}.purge`);
+      await mkdir(blocked);
+      await writeFile(path.join(blocked, 'x'), 'x'); // el segundo no se puede apartar
+      await assert.rejects(ops.purge([first ?? '', second ?? '']));
+      assert.deepEqual((await ops.listTrash()).entries.map((entry) => entry.id), [second], 'el que falló sigue en la papelera');
+      assert.deepEqual(await readdir(h.stagingDir), [`${second ?? ''}.purge`], 'el otro no ocupa espacio a escondidas');
+    });
+
     it('caducidad: sin hora fiable no se elimina nada; los elementos «del futuro» nunca caducan', async () => {
       let now = new Date('2026-01-01T00:00:00Z');
       let trusted = false;
@@ -223,6 +262,14 @@ describe('FsOperations', () => {
       await writeFile(path.join(future, 'item'), 'x');
       assert.equal(await timed.purgeExpired(), 1, 'solo el caducado de verdad');
       assert.ok((await readdir(path.join(h.root, '.pcloud', 'trash'))).includes(path.basename(future)));
+    });
+
+    it('recover() termina un borrado definitivo que cortó un apagón', async () => {
+      await mkdir(path.join(h.stagingDir, '0000000000001-aaaaaaaa.purge', 'item'), { recursive: true });
+      await writeFile(path.join(h.stagingDir, '0000000000001-aaaaaaaa.purge', 'item', 'x.txt'), 'x');
+      await ops.recover();
+      assert.deepEqual(await readdir(h.stagingDir), []);
+      assert.equal(await readFile(data('informe.pdf'), 'utf8'), 'pdf v1');
     });
 
     it('recover() retira entradas sin elemento (corte antes del rename) y respeta las completas', async () => {

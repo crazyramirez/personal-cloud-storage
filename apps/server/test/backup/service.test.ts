@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -61,6 +61,9 @@ describe('BackupService', () => {
   let disks: FakeDisks;
   let service: BackupService;
   let sourceReady: boolean;
+  /** Generación del disco de la nube: cambia cada vez que se desconecta o vuelve. */
+  let generation: number;
+  let scanHook: (() => Promise<void>) | null;
 
   const make = (): BackupService =>
     new BackupService({
@@ -70,8 +73,17 @@ describe('BackupService', () => {
       mountpoint,
       sourceRoot: source,
       sourceReady: () => sourceReady,
+      openSource: async () => {
+        const mine = generation;
+        return async () => {
+          if (!sourceReady || generation !== mine) throw new Error('el volumen cambió');
+        };
+      },
       log: { info: () => undefined, warn: () => undefined, error: () => undefined },
-      verifyMount: async () => agent.mounted !== null,
+      verifyMount: async () => {
+        await scanHook?.();
+        return agent.mounted !== null;
+      },
       flush: async () => undefined,
     });
 
@@ -85,6 +97,8 @@ describe('BackupService', () => {
     agent = new FakeAgent();
     disks = new FakeDisks();
     sourceReady = true;
+    generation = 1;
+    scanHook = null;
     service = make();
   });
 
@@ -92,6 +106,21 @@ describe('BackupService', () => {
     service.stop();
     db.close();
     await rm(base, { recursive: true, force: true });
+  });
+
+  it('si la base de datos no admite escrituras, la copia falla sin tumbar el servidor ni quedar «en curso»', async () => {
+    disks.disks = [disk(UUID)];
+    await service.poll();
+    await service.assign(UUID, 1);
+    db.exec('PRAGMA query_only = 1');
+    try {
+      await service.startSync(false);
+      await service.settled(); // sin promesa rechazada: en producción cerraría el proceso
+      assert.equal(service.status().phase, 'idle');
+      assert.equal(service.status().problem, 'DISK_ERROR');
+    } finally {
+      db.exec('PRAGMA query_only = 0');
+    }
   });
 
   it('un disco nuevo aparece como no asignado; al asignarlo se marca y se desmonta', async () => {
@@ -165,6 +194,30 @@ describe('BackupService', () => {
     await service.settled();
     assert.equal(service.status().problem, 'SOURCE_UNAVAILABLE');
     assert.ok(!agent.calls.slice(2).includes(`mount ${UUID}`), 'ni siquiera se monta');
+  });
+
+  it('si la nube se desconecta durante el recorrido y vuelve enseguida, no aparta nada (no es un borrado)', async () => {
+    disks.disks = [disk(UUID)];
+    await service.poll();
+    await service.assign(UUID, 1);
+    await mkdir(path.join(source, 'fotos'));
+    for (let i = 0; i < 5; i += 1) await writeFile(path.join(source, 'fotos', `${i}.jpg`), 'x');
+    await service.startSync(false, 1);
+    await service.settled();
+    assert.equal(service.status().lastRun?.result, 'ok');
+
+    // La segunda comprobación es la de después del recorrido: para entonces falta una carpeta, pero el
+    // disco vuelve a estar listo (con otro montaje).
+    let checks = 0;
+    scanHook = async () => {
+      checks += 1;
+      if (checks === 2) generation += 2;
+    };
+    await rename(path.join(source, 'fotos'), path.join(base, 'aparte'));
+    await service.startSync(false, 1);
+    await service.settled();
+    assert.equal(service.status().problem, 'SOURCE_UNAVAILABLE');
+    assert.equal((await readdir(path.join(mountpoint, 'Personal Cloud Storage', 'fotos'))).length, 5, 'la copia sigue entera');
   });
 
   it('muchos borrados piden confirmación; sin confirmar no se toca nada', async () => {

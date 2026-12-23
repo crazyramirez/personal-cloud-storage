@@ -7,8 +7,9 @@
  * Corre como pcloud con el grupo systemd-journal (pcloud-smb-recent.service): así el servidor web
  * no necesita leer el diario. Solo lee el diario y escribe en la base de datos (disco del
  * sistema); nunca toca el disco de datos. Guarda el cursor de journalctl con cada lote para no
- * perder ni repetir líneas al reiniciarse. Si journalctl termina, sale con error y systemd lo
- * vuelve a arrancar.
+ * perder ni repetir líneas al reiniciarse; si solo hubo lecturas (Samba anota cada apertura), basta
+ * con hacerlo cada pocos minutos: no se escribe en la tarjeta por mirar un archivo. Si journalctl
+ * termina, sale con error y systemd lo vuelve a arrancar.
  */
 
 import { spawn } from 'node:child_process';
@@ -22,6 +23,8 @@ import { reportCliError } from './common.ts';
 
 const FLUSH_MS = 2000;
 const FLUSH_EVENTS = 500;
+/** Cada cuánto se guarda el cursor si no hay nada más que guardar. */
+const CURSOR_ONLY_MS = 5 * 60_000;
 
 /** MESSAGE del diario: texto, o array de bytes si no era UTF-8 válido. */
 function messageOf(value: unknown): string | null {
@@ -48,13 +51,15 @@ async function main(): Promise<number> {
   let pending: Array<{ event: AuditEvent; at: string }> = [];
   let lastCursor: string | null = null;
   let received = 0;
-  const flush = (): void => {
-    if (pending.length === 0 && lastCursor === null) return;
+  let savedAt = performance.now();
+  const flush = (final = false): void => {
+    if (pending.length === 0 && (lastCursor === null || (!final && performance.now() - savedAt < CURSOR_ONLY_MS))) return;
     store.record(pending, lastCursor);
     pending = [];
     lastCursor = null;
+    savedAt = performance.now();
   };
-  const timer = setInterval(flush, FLUSH_MS);
+  const timer = setInterval(() => flush(), FLUSH_MS);
 
   createInterface({ input: journal.stdout }).on('line', (line) => {
     received += 1;
@@ -90,7 +95,7 @@ async function main(): Promise<number> {
     journal.once('close', (exit, signal) => resolve(signal === 'SIGTERM' ? 0 : (exit ?? 1)));
   });
   clearInterval(timer);
-  flush();
+  flush(true);
   // Un cursor que ya no existe (diario rotado o en memoria tras reiniciar) hace que journalctl
   // falle sin leer nada: se olvida y el siguiente arranque empieza por lo nuevo.
   if (code !== 0 && received === 0 && cursor !== null) {

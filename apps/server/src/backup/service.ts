@@ -67,6 +67,12 @@ export interface BackupServiceDeps {
   readonly sourceRoot: string;
   /** La nube se puede leer (StorageGuardian READY o READ_ONLY). */
   readonly sourceReady: () => boolean;
+  /**
+   * Fija el disco de la nube que se va a leer. Devuelve una comprobación que falla si, desde entonces,
+   * se desconectó aunque ya haya vuelto: `sourceReady` solo no ve un corte que empieza y acaba entre
+   * dos preguntas, y lo que falte de un recorrido a medias parecería borrado.
+   */
+  readonly openSource: () => Promise<() => Promise<void>>;
   readonly clock?: () => Date;
   readonly log: BackupLogger;
   /** Ruta del dispositivo por UUID (en pruebas, un fichero cualquiera). */
@@ -140,7 +146,9 @@ export class BackupService {
     // Si el disco de copia quedó montado (reinicio a mitad), se desmonta: nunca se deja montado.
     const assigned = this.#assigned();
     if (assigned !== null && this.#disks.some((disk) => disk.uuid === assigned.fsUuid && disk.mountpoint !== null)) {
-      void this.#d.agent.request('unmount', assigned.fsUuid);
+      this.#d.agent.request('unmount', assigned.fsUuid).catch((error: unknown) => {
+        this.#d.log.warn({ err: error }, 'no se pudo desmontar el disco de copia al arrancar');
+      });
     }
     this.#timer = setInterval(() => void this.poll(), intervalMs);
     this.#timer.unref();
@@ -294,9 +302,18 @@ export class BackupService {
     if (assigned === null) throw new AppError('PRECONDITION_FAILED', 'No hay ningún disco de copia asignado');
     this.#phase = 'mounting';
     this.#problem = null;
-    this.#running = this.#run(assigned, confirm, userId).finally(() => {
-      this.#running = null;
-    });
+    // Pase lo que pase (también si la base de datos no admite escrituras), un fallo de la copia no
+    // puede tumbar el servidor ni dejarla «en curso» para siempre.
+    this.#running = this.#run(assigned, confirm, userId)
+      .catch((error: unknown) => {
+        this.#d.log.error({ err: error }, 'la copia de seguridad no se pudo registrar');
+        this.#problem = 'DISK_ERROR';
+      })
+      .finally(() => {
+        this.#phase = 'idle';
+        this.#progress = null;
+        this.#running = null;
+      });
   }
 
   cancel(): void {
@@ -341,12 +358,17 @@ export class BackupService {
     try {
       if (!this.#disks.some((disk) => disk.uuid === uuid)) throw new SyncAbortedError('DISK_NOT_CONNECTED');
       if (!this.#d.sourceReady()) throw new SyncAbortedError('SOURCE_UNAVAILABLE');
+      const unavailable = (cause: unknown): never => {
+        this.#d.log.warn({ err: cause }, 'el disco de la nube cambió durante la copia');
+        throw new SyncAbortedError('SOURCE_UNAVAILABLE');
+      };
+      const sameSource = await this.#d.openSource().catch(unavailable);
       this.#phase = 'mounting';
       await this.#mount(uuid);
       mounted = true;
       const guard = async (): Promise<void> => {
         if (!(await this.#isMounted(uuid))) throw new SyncAbortedError('DISK_REMOVED');
-        if (!this.#d.sourceReady()) throw new SyncAbortedError('SOURCE_UNAVAILABLE');
+        await sameSource().catch(unavailable);
       };
       await guard();
       const metaDir = path.join(this.#d.mountpoint, META_DIR);
@@ -357,9 +379,13 @@ export class BackupService {
       this.#progress = { filesTotal: 0, filesDone: 0, bytesTotal: 0, bytesDone: 0, current: null, bytesPerSecond: 0 };
       const mirrorRoot = path.join(this.#d.mountpoint, MIRROR_DIR);
       const [source, target] = await Promise.all([
-        scanTree(this.#d.sourceRoot, { signal: abort.signal, skipTop: isReservedTopName }),
+        scanTree(this.#d.sourceRoot, { signal: abort.signal, skipTop: isReservedTopName, tolerateUnreadable: true }),
         scanTree(mirrorRoot, { signal: abort.signal, removeStaleTemps: true }),
       ]);
+      // Siempre, y antes de comparar: si la nube se desconectó durante el recorrido, lo que falta no es
+      // que se haya borrado. Vale también si ya ha vuelto (es otro montaje).
+      await guard();
+      const unreadable = [...source.unreadable].map(([rel, code]) => ({ rel, code }));
       const plan = planSync(source, target);
       summary = plan.summary;
 
@@ -383,10 +409,11 @@ export class BackupService {
       this.#phase = 'copying';
       const outcome = await this.#copy(plan, mirrorRoot, path.join(archiveBase, stamp), guard, abort.signal);
       bytesCopied = outcome.bytesCopied;
-      failedFiles = outcome.failed.length;
+      const failed = [...unreadable, ...outcome.failed];
+      failedFiles = failed.length;
 
       this.#phase = 'finishing';
-      await this.#writeReport(metaDir, stamp, startedAt, plan, outcome.failed);
+      await this.#writeReport(metaDir, stamp, startedAt, plan, failed);
       await rmdir(path.join(archiveBase, stamp)).catch(() => undefined); // vacía = sin cambios que guardar
       result = failedFiles === 0 ? 'ok' : 'ok_with_errors';
     } catch (caught) {

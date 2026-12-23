@@ -16,12 +16,16 @@
  * Antes de cada archivo se comprueba que el disco de copia sigue siendo el mismo dispositivo y que
  * la nube sigue disponible; si no, se para limpiamente. Lo ya copiado vale: la siguiente vez solo
  * se copia lo que falte.
+ *
+ * Un archivo o una carpeta de la nube que no se puede LEER (un sector dañado, por ejemplo) no para
+ * la copia ni cuenta como borrado: lo que hubiera de él en la copia se queda donde está, se anota
+ * como fallo y se sigue con el resto. Solo los errores del disco de COPIA la detienen.
  */
 
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createWriteStream, constants } from 'node:fs';
-import { lstat, mkdir, open, readdir, rename, rm, stat, statfs, unlink, utimes } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, rm, stat, statfs, unlink, utimes, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
@@ -42,6 +46,7 @@ const MTIME_TOLERANCE_MS = 2000;
 const BATCH_FILES = 200;
 const BATCH_BYTES = 512 * 1024 * 1024;
 const BATCH_MS = 15_000;
+const COPY_CHUNK = 1024 * 1024;
 
 export interface FileEntry {
   readonly size: number;
@@ -52,12 +57,19 @@ export interface FileEntry {
 export interface Tree {
   readonly files: Map<string, FileEntry>;
   readonly dirs: Set<string>;
+  /** Lo que existe pero no se pudo leer (ruta → código): no se sabe qué hay, así que no se toca. */
+  readonly unreadable: Map<string, string>;
 }
 
 export interface ScanOptions {
   readonly signal?: AbortSignal;
   /** Nombres de primer nivel que no se recorren (p. ej. `.pcloud`). */
   readonly skipTop?: (name: string) => boolean;
+  /**
+   * Anota en `unreadable` lo que no se puede leer y sigue (la nube). Sin esto, el primer error corta
+   * el recorrido (el disco de copia: planificar con datos a medias no es seguro).
+   */
+  readonly tolerateUnreadable?: boolean;
   /** Borra temporales propios abandonados por una sincronización interrumpida. */
   readonly removeStaleTemps?: boolean;
   readonly onProgress?: (files: number) => void;
@@ -82,6 +94,7 @@ const join = (parent: string, name: string): string => (parent === '' ? name : `
 export async function scanTree(root: string, options: ScanOptions = {}): Promise<Tree> {
   const files = new Map<string, FileEntry>();
   const dirs = new Set<string>();
+  const unreadable = new Map<string, string>();
   const pending: string[] = [''];
   while (pending.length > 0) {
     checkAbort(options.signal);
@@ -90,8 +103,19 @@ export async function scanTree(root: string, options: ScanOptions = {}): Promise
     try {
       entries = await readdir(path.join(root, rel), { withFileTypes: true });
     } catch (error) {
-      if (rel === '' && (error as NodeJS.ErrnoException).code === 'ENOENT') break;
-      throw error;
+      const code = errorCode(error);
+      if (rel === '') {
+        if (code === 'ENOENT') break;
+        throw error;
+      }
+      // Alguien la ha borrado o movido durante el recorrido.
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        dirs.delete(rel);
+        continue;
+      }
+      if (options.tolerateUnreadable !== true) throw error;
+      unreadable.set(rel, code);
+      continue;
     }
     for (const entry of entries) {
       const name = entry.name;
@@ -105,14 +129,24 @@ export async function scanTree(root: string, options: ScanOptions = {}): Promise
           if (options.removeStaleTemps === true) await unlink(path.join(root, child)).catch(() => undefined);
           continue;
         }
-        const info = await lstat(path.join(root, child)).catch(() => null);
-        if (info === null || !info.isFile()) continue;
+        let info;
+        try {
+          info = await lstat(path.join(root, child));
+        } catch (error) {
+          // Solo «ya no existe» significa que no está; cualquier otro error es que no se sabe.
+          const code = errorCode(error);
+          if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+          if (options.tolerateUnreadable !== true) throw error;
+          unreadable.set(child, code);
+          continue;
+        }
+        if (!info.isFile()) continue;
         files.set(child, { size: info.size, mtimeMs: info.mtimeMs });
         if (files.size % 500 === 0) options.onProgress?.(files.size);
       }
     }
   }
-  return { files, dirs };
+  return { files, dirs, unreadable };
 }
 
 export interface CopyItem {
@@ -151,9 +185,18 @@ export function sameFile(a: FileEntry, b: FileEntry): boolean {
 
 /** Compara la nube (`source`) con la copia (`target`) y decide qué hacer. No toca nada. */
 export function planSync(source: Tree, target: Tree): SyncPlan {
+  // Lo que cuelga de algo ilegible en la nube no se aparta: no aparecer no significa no estar.
+  const unknown = (rel: string): boolean => {
+    if (source.unreadable.size === 0) return false;
+    for (let current = rel; current !== ''; current = parentOf(current)) {
+      if (source.unreadable.has(current)) return true;
+    }
+    return false;
+  };
+
   // Carpetas sobrantes: en la copia, no en la nube. Solo la más alta de cada rama.
   const archiveDirs = [...target.dirs]
-    .filter((dir) => !source.dirs.has(dir))
+    .filter((dir) => !source.dirs.has(dir) && !unknown(dir))
     .filter((dir) => {
       const parent = parentOf(dir);
       return parent === '' || source.dirs.has(parent);
@@ -169,7 +212,7 @@ export function planSync(source: Tree, target: Tree): SyncPlan {
   const archiveFiles: string[] = [];
   let removedFiles = 0;
   for (const rel of target.files.keys()) {
-    if (source.files.has(rel)) continue;
+    if (source.files.has(rel) || unknown(rel)) continue;
     removedFiles += 1;
     if (!archivedDir(rel)) archiveFiles.push(rel);
   }
@@ -237,13 +280,23 @@ async function moveAside(from: string, to: string): Promise<void> {
   await rename(from, to);
 }
 
-const errorCode = (error: unknown): string => {
+/** Error al leer un archivo de la nube: es de ese archivo, no del disco de copia. */
+class SourceReadError extends Error {
+  readonly code: string;
+
+  constructor(cause: unknown) {
+    super('no se pudo leer el archivo de la nube', { cause });
+    this.code = errorCode(cause);
+  }
+}
+
+function errorCode(error: unknown): string {
   if (error instanceof SyncAbortedError) return error.code;
   const code = (error as NodeJS.ErrnoException | null)?.code;
   return typeof code === 'string' ? code : 'EIO';
-};
+}
 
-/** Errores que indican que el disco entero falla: no tiene sentido seguir archivo a archivo. */
+/** Errores que indican que el disco de copia falla: no tiene sentido seguir archivo a archivo. */
 const FATAL = new Set(['EIO', 'EROFS', 'ENOSPC', 'ENODEV', 'ENXIO', 'ESTALE', 'ENOTCONN', 'DISK_REMOVED', 'SOURCE_UNAVAILABLE']);
 
 interface Staged {
@@ -263,6 +316,10 @@ export async function executePlan(plan: SyncPlan, sourceRoot: string, mirrorRoot
   let filesDone = 0;
   const fail = (rel: string, error: unknown): void => {
     const code = errorCode(error);
+    if (error instanceof SourceReadError) {
+      failed.push({ rel, code });
+      return;
+    }
     if (FATAL.has(code)) throw error instanceof SyncAbortedError ? error : new SyncAbortedError(code === 'ENOSPC' ? 'NO_SPACE' : code === 'EROFS' ? 'READ_ONLY' : 'DISK_ERROR');
     failed.push({ rel, code });
   };
@@ -363,11 +420,24 @@ async function copyOne(
   hooks: ExecuteHooks,
   onBytes: (delta: number) => void,
 ): Promise<boolean> {
-  const source = await open(from, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const reading = async <T>(operation: Promise<T>): Promise<T> =>
+    operation.catch((error: unknown) => {
+      throw new SourceReadError(error);
+    });
+  const source: FileHandle = await reading(open(from, constants.O_RDONLY | constants.O_NOFOLLOW));
   let written = 0;
   try {
-    const before = await source.stat();
+    const before = await reading(source.stat());
     if (!before.isFile()) return false;
+    // Lectura propia (y no createReadStream) para saber de qué disco es un error.
+    const chunks = async function* (): AsyncGenerator<Buffer> {
+      for (;;) {
+        const buffer = Buffer.allocUnsafe(COPY_CHUNK);
+        const { bytesRead } = await reading(source.read(buffer, 0, buffer.length, null));
+        if (bytesRead === 0) return;
+        yield buffer.subarray(0, bytesRead);
+      }
+    };
     const counter = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         written += chunk.length;
@@ -376,15 +446,16 @@ async function copyOne(
       },
     });
     await pipeline(
-      source.createReadStream({ autoClose: false, highWaterMark: 1024 * 1024 }),
+      chunks,
       counter,
-      createWriteStream(temp, { flags: 'wx', mode: 0o600, highWaterMark: 1024 * 1024 }),
+      createWriteStream(temp, { flags: 'wx', mode: 0o600, highWaterMark: COPY_CHUNK }),
       { signal: hooks.signal },
     ).catch((error: unknown) => {
       if (hooks.signal.aborted) throw new SyncAbortedError('CANCELLED');
+      onBytes(-written);
       throw error;
     });
-    const after = await source.stat();
+    const after = await reading(source.stat());
     if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || written !== after.size) {
       onBytes(-written);
       await unlink(temp).catch(() => undefined);
@@ -434,18 +505,47 @@ export function reserveFor(total: number): number {
   return Math.min(4 * 1024 ** 3, Math.max(64 * 1024 ** 2, Math.round(total * 0.005)));
 }
 
+/** Lo que ocupa una carpeta de archivo (suma de tamaños; lo ilegible no cuenta). */
+async function archiveBytes(dir: string): Promise<number> {
+  let bytes = 0;
+  const pending = [dir];
+  while (pending.length > 0) {
+    const current = pending.pop() as string;
+    for (const entry of await readdir(current, { withFileTypes: true }).catch(() => [])) {
+      const child = path.join(current, entry.name);
+      if (entry.isDirectory()) pending.push(child);
+      else bytes += (await lstat(child).catch(() => null))?.size ?? 0;
+    }
+  }
+  return bytes;
+}
+
 /**
  * Hace sitio para `needed` bytes borrando el archivo MÁS ANTIGUO primero (nunca el espejo).
- * Devuelve true si al final cabe.
+ * Devuelve true si al final cabe. Si ni borrándolo todo cabría, no borra NADA: perder el historial
+ * para acabar fallando igual sería lo peor de los dos mundos.
  */
-export async function makeRoom(root: string, archiveBase: string, needed: number, keep: string | null): Promise<boolean> {
-  for (;;) {
-    const { free, total } = await freeBytes(root);
-    if (free - reserveFor(total) >= needed) return true;
-    const oldest = (await listArchives(archiveBase)).find((archive) => archive.name !== keep);
-    if (oldest === undefined) return false;
-    await rm(path.join(archiveBase, oldest.name), { recursive: true, force: true });
+export async function makeRoom(
+  root: string,
+  archiveBase: string,
+  needed: number,
+  keep: string | null,
+  space: (root: string) => Promise<{ free: number; total: number }> = freeBytes,
+): Promise<boolean> {
+  const fits = async (extra = 0): Promise<boolean> => {
+    const { free, total } = await space(root);
+    return free + extra - reserveFor(total) >= needed;
+  };
+  if (await fits()) return true;
+  const archives = (await listArchives(archiveBase)).filter((archive) => archive.name !== keep);
+  let recoverable = 0;
+  for (const archive of archives) recoverable += await archiveBytes(path.join(archiveBase, archive.name));
+  if (!(await fits(recoverable))) return false;
+  for (const archive of archives) {
+    await rm(path.join(archiveBase, archive.name), { recursive: true, force: true });
+    if (await fits()) return true;
   }
+  return false;
 }
 
 export async function exists(target: string): Promise<boolean> {

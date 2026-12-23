@@ -5,6 +5,7 @@
  */
 
 import { argon2, randomBytes, timingSafeEqual } from 'node:crypto';
+import { AppError } from '../errors.ts';
 
 interface Argon2Params {
   readonly memory: number;
@@ -22,7 +23,30 @@ function b64(buffer: Buffer): string {
   return buffer.toString('base64').replace(/=+$/, '');
 }
 
-function derive(password: string, nonce: Buffer, params: Argon2Params, tagLength: number): Promise<Buffer> {
+// Cada derivación ocupa ~64 MiB y un hilo durante ~0,5 s en la Pi: dos a la vez como mucho y una
+// cola corta. Una ráfaga de inicios de sesión no debe dejar sin memoria ni hilos al resto.
+const MAX_PARALLEL = 2;
+const MAX_WAITING = 32;
+let running = 0;
+const waiting: Array<() => void> = [];
+
+async function derive(password: string, nonce: Buffer, params: Argon2Params, tagLength: number): Promise<Buffer> {
+  if (running >= MAX_PARALLEL) {
+    if (waiting.length >= MAX_WAITING) throw new AppError('RATE_LIMITED', 'Demasiados intentos. Espera unos minutos y vuelve a probar.', { retryable: true });
+    await new Promise<void>((resolve) => waiting.push(resolve)); // quien termina cede su hueco
+  } else {
+    running += 1;
+  }
+  try {
+    return await deriveNow(password, nonce, params, tagLength);
+  } finally {
+    const next = waiting.shift();
+    if (next === undefined) running -= 1;
+    else next();
+  }
+}
+
+function deriveNow(password: string, nonce: Buffer, params: Argon2Params, tagLength: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     argon2(
       'argon2id',

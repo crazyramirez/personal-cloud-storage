@@ -32,11 +32,21 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) 
 export interface ListOptions {
   readonly cursor?: string | undefined;
   readonly limit?: number | undefined;
+  readonly sort?: 'name' | 'date' | 'size' | 'type' | undefined;
+  readonly descending?: boolean | undefined;
+}
+
+/** Extensión para ordenar por tipo: el mismo criterio que la web (utils/viewers.ts). */
+function extensionOf(name: string): string {
+  const dot = name.lastIndexOf('.');
+  return dot <= 0 ? name.toLowerCase() : name.slice(dot + 1).toLowerCase();
 }
 
 /**
- * Lista una carpeta. Solo se hace `lstat` de la página pedida: una carpeta con 100 000
- * entradas no implica 100 000 consultas ni se envía de una vez (spec §9).
+ * Lista una carpeta. Por nombre o por tipo solo se hace `lstat` de la página pedida: una carpeta
+ * con 100 000 entradas no implica 100 000 consultas ni se envía de una vez (spec §9). Por fecha o
+ * tamaño hay que consultarlas todas, y solo si no caben en una página: ordenar cada página por
+ * separado daría «los más recientes» de la primera parte de la carpeta, no de la carpeta.
  */
 export async function listDirectory(dataRoot: string, clientPath: string, options: ListOptions = {}): Promise<FsListResponse> {
   const segments = parseClientPath(clientPath);
@@ -47,9 +57,28 @@ export async function listDirectory(dataRoot: string, clientPath: string, option
   const visible = dirents.filter(
     (entry) => (entry.isDirectory() || entry.isFile()) && !(segments.length === 0 && isReservedTopName(entry.name)),
   );
+  const sort = options.sort ?? 'name';
+  const direction = options.descending === true ? -1 : 1;
+  const start = options.cursor === undefined ? 0 : Number(options.cursor);
+  const limit = options.limit ?? DEFAULT_PAGE_SIZE;
+  const rank = new Map<string, number>();
+  if ((sort === 'date' || sort === 'size') && (start > 0 || visible.length > limit)) {
+    await mapLimit(visible, STAT_CONCURRENCY, async (entry) => {
+      try {
+        const stats = await lstat(path.join(dir.abs, entry.name));
+        rank.set(entry.name, sort === 'date' ? stats.mtimeMs : stats.isDirectory() ? 0 : stats.size);
+      } catch (error) {
+        if (errnoOf(error) !== 'ENOENT') throw error;
+      }
+    });
+  }
   visible.sort((a, b) => {
     const kind = Number(b.isDirectory()) - Number(a.isDirectory());
-    return kind !== 0 ? kind : collator.compare(a.name, b.name);
+    if (kind !== 0) return kind;
+    let result = 0;
+    if (rank.size > 0) result = (rank.get(a.name) ?? 0) - (rank.get(b.name) ?? 0);
+    else if (sort === 'type') result = collator.compare(extensionOf(a.name), extensionOf(b.name));
+    return (result || collator.compare(a.name, b.name)) * direction;
   });
 
   const keyCounts = new Map<string, number>();
@@ -58,8 +87,6 @@ export async function listDirectory(dataRoot: string, clientPath: string, option
     keyCounts.set(key, (keyCounts.get(key) ?? 0) + 1);
   }
 
-  const start = options.cursor === undefined ? 0 : Number(options.cursor);
-  const limit = options.limit ?? DEFAULT_PAGE_SIZE;
   const page = visible.slice(start, start + limit);
 
   const entries = await mapLimit(page, STAT_CONCURRENCY, async (entry): Promise<FsEntry | null> => {

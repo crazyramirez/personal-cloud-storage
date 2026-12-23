@@ -45,7 +45,9 @@ import { listDirectory } from '../storage/files.ts';
 import { formatClientPath, parseClientPath, resolveInside } from '../storage/paths.ts';
 import { StorageUnavailableError } from '../storage/storage-guardian.ts';
 import { planZip, streamZip } from '../storage/zip.ts';
+import { addressKey } from '../http/limits.ts';
 import { stateOf, type ShareRow, type ShareStore } from './store.ts';
+import { GuestTransfers } from './transfers.ts';
 
 export interface GuestDeps {
   readonly db: Db;
@@ -58,6 +60,8 @@ export interface GuestDeps {
   readonly maxDownloads?: number;
   /** Se llama cuando un enlace deja de estar activo (agotado), para apagar Funnel si era el último. */
   readonly onShareChanged?: () => void;
+  /** Descargas en curso; main.ts lo comparte con la puerta para no apagarla a media descarga. */
+  readonly transfers?: GuestTransfers;
   /** Visores (ffmpeg, LibreOffice). Sin ellos solo se ven los formatos que el navegador abre tal cual. */
   readonly media?: GuestMedia;
   /** Vistas simultáneas (imágenes, vídeos, documentos) en total. */
@@ -373,7 +377,7 @@ export async function buildGuestApp(deps: GuestDeps): Promise<FastifyInstance> {
   const pinByIp = new Window(5, 15 * 60_000); // por IP y enlace
   const pinByShare = new Window(20, 60 * 60_000); // por enlace, todas las IP
   const grants = new Map<string, { shareId: string; expiresAt: number }>();
-  let downloading = 0;
+  const transfers = deps.transfers ?? new GuestTransfers();
   let verifying = false;
 
   const app = Fastify({
@@ -412,7 +416,7 @@ export async function buildGuestApp(deps: GuestDeps): Promise<FastifyInstance> {
       .header('cross-origin-opener-policy', 'same-origin')
       .header('permissions-policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()')
       .header('content-security-policy', `default-src 'none'; style-src 'nonce-${nonce}'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`);
-    if (!requests.take(clientIp(request), Date.now())) throw new GuestHttpError(429, 'slow');
+    if (!requests.take(addressKey(clientIp(request)), Date.now())) throw new GuestHttpError(429, 'slow');
   });
 
   const sendHtml = (reply: FastifyReply, status: number, input: PageInput): FastifyReply =>
@@ -425,6 +429,7 @@ export async function buildGuestApp(deps: GuestDeps): Promise<FastifyInstance> {
     if (error instanceof GuestHttpError) failure = error;
     else if (error instanceof StorageUnavailableError) failure = new GuestHttpError(503, 'offline');
     else if (error instanceof AppError && (error.code === 'NOT_FOUND' || error.code === 'INVALID_PATH')) failure = new GuestHttpError(404, 'moved');
+    else if (error instanceof AppError && error.code === 'RATE_LIMITED') failure = new GuestHttpError(429, 'slow');
     else if (error instanceof AppError && error.code === 'STORAGE_UNAVAILABLE') failure = new GuestHttpError(503, 'offline');
     else if (['EIO', 'ENODEV', 'ENXIO', 'ESTALE', 'ENOTCONN'].includes(errnoOf(error) ?? '')) {
       failure = new GuestHttpError(503, 'offline');
@@ -530,17 +535,20 @@ export async function buildGuestApp(deps: GuestDeps): Promise<FastifyInstance> {
     }
   };
 
+  /**
+   * El invitado puede haberse ido mientras se preparaba la respuesta. Su «close» ya pasó: un hueco
+   * reservado ahora no se liberaría nunca y, si es una descarga, dejaría la puerta publicada.
+   */
+  const stillThere = (reply: FastifyReply): void => {
+    if (reply.raw.destroyed) throw new GuestHttpError(404, 'gone');
+  };
+
   /** Vistas simultáneas (aparte de las descargas: un vídeo abre a veces dos conexiones). */
   const maxViews = deps.maxViews ?? 8;
-  let viewing = 0;
-  const reserveView = (reply: FastifyReply): void => {
-    if (viewing >= maxViews) throw new GuestHttpError(429, 'busy');
-    viewing += 1;
-    let released = false;
-    reply.raw.once('close', () => {
-      if (!released) viewing -= 1;
-      released = true;
-    });
+  const reserveView = (reply: FastifyReply, share: ShareRow): void => {
+    stillThere(reply);
+    if (transfers.viewing >= maxViews) throw new GuestHttpError(429, 'busy');
+    reply.raw.once('close', transfers.enter({ shareId: share.id, abort: () => reply.raw.destroy(), view: true }));
   };
 
   /** CSP de la página del visor: además de su estilo, imágenes, vídeo y marcos de su mismo origen. */
@@ -730,7 +738,7 @@ ${listing.total > 0 ? `<div class="actions"><a class="btn" href="${linkTo(token,
     const share = activeShare(token);
     if (share.passwordHash === null) return reply.status(303).header('location', `/s/${token}`).send();
     const now = Date.now();
-    const ipKey = `${clientIp(request)}|${share.id}`;
+    const ipKey = `${addressKey(clientIp(request))}|${share.id}`;
     if (pinByIp.blocked(ipKey, now) || pinByShare.blocked(share.id, now) || verifying) throw new GuestHttpError(429, 'slow');
     const pin = (request.body as { pin?: unknown } | undefined)?.pin;
     if (typeof pin !== 'string' || pin.length === 0 || pin.length > 128) return lockedPage(request, reply, share, true);
@@ -762,14 +770,10 @@ ${listing.total > 0 ? `<div class="actions"><a class="btn" href="${linkTo(token,
   });
 
   /** Reserva un hueco de descarga; se libera al cerrarse la respuesta. */
-  const reserve = (reply: FastifyReply): void => {
-    if (downloading >= maxDownloads) throw new GuestHttpError(429, 'busy');
-    downloading += 1;
-    let released = false;
-    reply.raw.once('close', () => {
-      if (!released) downloading -= 1;
-      released = true;
-    });
+  const reserve = (reply: FastifyReply, share: ShareRow): void => {
+    stillThere(reply);
+    if (transfers.inFlight >= maxDownloads) throw new GuestHttpError(429, 'busy');
+    reply.raw.once('close', transfers.enter({ shareId: share.id, abort: () => reply.raw.destroy(), view: false }));
   };
 
   /** Cuenta una descarga nueva y avisa si el enlace se ha agotado. */
@@ -783,10 +787,16 @@ ${listing.total > 0 ? `<div class="actions"><a class="btn" href="${linkTo(token,
 
   app.get('/s/:token/f', async (request, reply) => {
     const { token } = request.params as { token: string };
-    const share = activeShare(token);
+    const share = store.byToken(token);
+    const state = share === null ? null : stateOf(share, clock());
+    if (share === null || (state !== 'active' && state !== 'exhausted')) throw new GuestHttpError(404, 'gone');
+    const segments = targetSegments(share, (request.query as { p?: unknown }).p);
+    const what = formatClientPath(segments);
+    const transferKey = `${share.id}|${addressKey(clientIp(request))}|${what}`;
+    // Agotado: solo se deja terminar una descarga que ya se contó. Para lo demás, no existe.
+    if (state === 'exhausted' && (request.headers.range === undefined || !transfers.known(transferKey, Date.now()))) throw new GuestHttpError(404, 'gone');
     if (!unlocked(request, share)) return lockedPage(request, reply, share, false);
     const lease = await guardian.assertReadableVolume();
-    const segments = targetSegments(share, (request.query as { p?: unknown }).p);
     const file = await resolveInside(lease.dataRoot, segments, 'file');
     const size = file.stats.size;
     const name = segments.at(-1) ?? share.name;
@@ -795,18 +805,22 @@ ${listing.total > 0 ? `<div class="actions"><a class="btn" href="${linkTo(token,
     const range = ifRange !== undefined && ifRange !== etag ? null : parseRange(request.headers.range, size);
     if (range === 'unsatisfiable') return reply.status(416).header('content-range', `bytes */${size}`).send();
 
-    reserve(reply);
-    // Una descarga = una petición que empieza por el principio (las reanudaciones no cuentan).
-    if (range === null || range.start === 0) countDownload(request, share, formatClientPath(segments));
+    reserve(reply, share);
+    // Continuar una descarga ya contada no cuenta otra vez; cualquier otra petición, sí (GuestTransfers).
+    const bytes = range === null ? size : range.end - range.start + 1;
+    if (range === null || !transfers.resume(transferKey, etag, bytes, Date.now())) {
+      countDownload(request, share, what);
+      transfers.start(transferKey, share.id, etag, size, bytes, Date.now());
+    }
     void reply
       .header('content-type', 'application/octet-stream')
       .header('content-disposition', contentDisposition(name))
       .header('content-security-policy', "sandbox; default-src 'none'");
-    return sendBytes(reply, share, file.abs, size, file.stats.mtimeMs, range, etag);
+    return sendBytes(reply, share, file.abs, size, file.stats.mtimeMs, range, etag, (read) => transfers.settle(transferKey, bytes, read, Date.now()));
   });
 
   /** Envía el archivo (entero o el rango pedido) y suma los bytes al enlace. */
-  const sendBytes = (reply: FastifyReply, share: ShareRow, abs: string, size: number, mtimeMs: number, range: { start: number; end: number } | null, etag: string): FastifyReply => {
+  const sendBytes = (reply: FastifyReply, share: ShareRow, abs: string, size: number, mtimeMs: number, range: { start: number; end: number } | null, etag: string, done?: (read: number) => void): FastifyReply => {
     void reply.header('accept-ranges', 'bytes').header('etag', etag).header('last-modified', new Date(mtimeMs).toUTCString());
     const start = range === null ? 0 : range.start;
     const end = range === null ? size - 1 : range.end;
@@ -814,7 +828,10 @@ ${listing.total > 0 ? `<div class="actions"><a class="btn" href="${linkTo(token,
     void reply.header('content-length', size === 0 ? 0 : end - start + 1);
     if (size === 0) return reply.send('');
     const stream = createReadStream(abs, { start, end });
-    stream.once('close', () => store.addBytes(share.id, stream.bytesRead));
+    stream.once('close', () => {
+      store.addBytes(share.id, stream.bytesRead);
+      done?.(stream.bytesRead);
+    });
     return reply.send(stream);
   };
 
@@ -842,7 +859,7 @@ ${listing.total > 0 ? `<div class="actions"><a class="btn" href="${linkTo(token,
     const ifRange = request.headers['if-range'];
     const range = ifRange !== undefined && ifRange !== etag ? null : parseRange(request.headers.range, size);
     if (range === 'unsatisfiable') return reply.status(416).header('content-range', `bytes */${size}`).send();
-    reserveView(reply);
+    reserveView(reply, share);
     // El visor de PDF del navegador no abre en un documento aislado (sandbox); el resto, sí.
     frameable(reply, type === 'application/pdf' ? "frame-ancestors 'self'" : "sandbox; default-src 'none'; frame-ancestors 'self'");
     void reply.header('content-type', type).header('content-disposition', contentDisposition(name, true));
@@ -855,7 +872,7 @@ ${listing.total > 0 ? `<div class="actions"><a class="btn" href="${linkTo(token,
     const target = await viewTarget(request, ['image']);
     if (target === 'locked') return reply.status(401).send();
     if (media === undefined || !needsImageConversion(target.name)) throw new GuestHttpError(404, 'notFound');
-    reserveView(reply);
+    reserveView(reply, target.share);
     const served = await media.image(await media.resolve(formatClientPath(target.segments)));
     store.addBytes(target.share.id, served.size);
     frameable(reply, "sandbox; default-src 'none'; frame-ancestors 'self'");
@@ -869,7 +886,7 @@ ${listing.total > 0 ? `<div class="actions"><a class="btn" href="${linkTo(token,
     const target = await viewTarget(request, ['office']);
     if (target === 'locked') return reply.status(401).send();
     if (media === undefined) throw new GuestHttpError(404, 'notFound');
-    reserveView(reply);
+    reserveView(reply, target.share);
     const served = await media.office(await media.resolve(formatClientPath(target.segments)));
     store.addBytes(target.share.id, served.size);
     frameable(reply, "frame-ancestors 'self'");
@@ -883,6 +900,7 @@ ${listing.total > 0 ? `<div class="actions"><a class="btn" href="${linkTo(token,
     const target = await viewTarget(request, ['video', 'audio']);
     if (target === 'locked') return reply.status(401).send();
     if (media === undefined || !media.capabilities.ffmpeg) throw new GuestHttpError(404, 'notFound');
+    reserveView(reply, target.share);
     const started = await media.stream(await media.resolve(formatClientPath(target.segments)), 0);
     if (started === null) throw new GuestHttpError(429, 'busy');
     const { child } = started;
@@ -913,7 +931,7 @@ ${listing.total > 0 ? `<div class="actions"><a class="btn" href="${linkTo(token,
     const lease = await guardian.assertReadableVolume();
     const segments = targetSegments(share, (request.query as { p?: unknown }).p);
     const plan = await planZip(lease.dataRoot, formatClientPath(segments), null, clock());
-    reserve(reply);
+    reserve(reply, share);
     countDownload(request, share, formatClientPath(segments));
     let sent = 0;
     async function* counted(): AsyncGenerator<Buffer> {

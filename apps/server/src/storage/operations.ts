@@ -6,7 +6,9 @@
  *    cada paso que modifica el disco.
  *  - NUNCA se sobrescribe nada: renombrar a un nombre ocupado es 409; mover o copiar a una carpeta
  *    donde el nombre existe usa «nombre (2)». La comprobación y el rename van en la misma cola
- *    serie que los commits de subidas (no hay carreras dentro del proceso).
+ *    serie que los commits de subidas (no hay carreras dentro del proceso). En la cola solo entra
+ *    eso: lo que puede durar minutos (copiar, medir una carpeta, borrar un árbol) va fuera, para que
+ *    una copia grande no deje esperando a las subidas.
  *  - «Eliminar» = mover a `.pcloud/trash` en el MISMO volumen (rename atómico). El borrado
  *    definitivo solo existe dentro de la papelera.
  *  - Tras cada rename se sincronizan los directorios afectados; las copias se construyen en
@@ -21,14 +23,14 @@ import { lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, unlink, utime
 import path from 'node:path';
 import type { ItemResult, TrashEntry, TrashListResponse } from '@pcloud/contracts';
 import { AppError, errnoOf } from '../errors.ts';
-import { syncDirectory } from '../fs/durability.ts';
+import { syncDirectory, writeAll } from '../fs/durability.ts';
 import { createFolder as createFolderIn } from './files.ts';
 import { checkNewName, foldKey, portabilityIssue, uniqueName } from './names.ts';
 import { formatClientPath, isReservedTopName, parseClientPath, resolveInside } from './paths.ts';
-import type { SerialQueue } from './serial.ts';
+import { SerialQueue } from './serial.ts';
 import { assertSpaceFor } from './space.ts';
 import { StorageUnavailableError, type VolumeLease } from './storage-guardian.ts';
-import type { VolumeGate } from './uploads.ts';
+import { VOLUME_ERRNOS, type VolumeGate } from './uploads.ts';
 
 /** Máximo de elementos (archivos + carpetas) que puede abarcar una copia. */
 export const MAX_COPY_ENTRIES = 20_000;
@@ -36,9 +38,10 @@ const TRASH_ID = /^[0-9]{13}-[0-9a-f]{8}$/;
 const TRASH_META = 'meta.json';
 const TRASH_ITEM = 'item';
 const COPY_SUFFIX = '.copy';
+/** Elemento sacado de la papelera para borrarlo: ya no se puede restaurar. */
+const PURGE_SUFFIX = '.purge';
 const RENAME_INTENT_SUFFIX = '.rename.json';
 const RENAMING_SUFFIX = '.renaming';
-const VOLUME_ERRNOS = new Set(['EIO', 'ENODEV', 'ENXIO', 'EROFS', 'ESTALE', 'ENOTCONN']);
 const COPY_BUFFER = 1024 * 1024;
 
 export interface FsOperationsOptions {
@@ -165,6 +168,10 @@ async function writeDurable(file: string, content: string): Promise<void> {
 export class FsOperations {
   readonly #o: FsOperationsOptions;
   readonly #clock: () => Date;
+  /** Copias de una en una entre sí (el disco no rinde con dos a la vez), sin parar lo demás. */
+  readonly #copies = new SerialQueue();
+  /** Trabajos de staging en curso: `recover()` no puede darlos por abandonados. */
+  readonly #working = new Set<string>();
 
   constructor(options: FsOperationsOptions) {
     this.#o = options;
@@ -333,6 +340,7 @@ export class FsOperations {
       const destSegments = parseClientPath(destination);
       const lease = await this.#o.gate.assertWritableVolume();
       const dest = await resolveInside(lease.dataRoot, destSegments, 'dir');
+      const taken = await takenKeys(dest.abs, destSegments.length === 0);
       return this.#batch(paths, async (from) => {
         const segments = parseClientPath(from);
         const name = segments.at(-1);
@@ -342,9 +350,10 @@ export class FsOperations {
         if (source.stats.isDirectory() && isInside(destSegments, segments)) {
           throw new AppError('INVALID_PATH', 'No se puede mover una carpeta dentro de sí misma');
         }
-        const finalName = uniqueName(name, await takenKeys(dest.abs, destSegments.length === 0));
+        const finalName = uniqueName(name, taken);
         const targetAbs = path.join(dest.abs, finalName);
         await this.#o.gate.revalidate(lease);
+        taken.add(foldKey(finalName));
         if (await exists(targetAbs)) throw new AppError('CONFLICT', 'El destino cambió durante la operación');
         await rename(source.abs, targetAbs);
         await syncDirectory(dest.abs);
@@ -359,12 +368,15 @@ export class FsOperations {
    * Copia elementos a una carpeta. Cada elemento se construye completo en staging (con fsync de
    * cada archivo y carpeta) y aparece en el destino con un único rename: nunca hay copias a medias
    * visibles. Si el nombre existe en el destino (o se copia en la misma carpeta) → «nombre (2)».
+   *
+   * Construir la copia puede durar minutos, así que va fuera de la cola de mutaciones; solo elegir
+   * el nombre y ponerla en su sitio van dentro. Si entretanto el original cambia, se descarta.
    */
   copy(paths: readonly string[], destination: string): Promise<ItemResult[]> {
-    return this.#o.serial.run(async () => {
+    return this.#copies.run(async () => {
       const destSegments = parseClientPath(destination);
       const lease = await this.#o.gate.assertWritableVolume();
-      const dest = await resolveInside(lease.dataRoot, destSegments, 'dir');
+      await resolveInside(lease.dataRoot, destSegments, 'dir');
       return this.#batch(paths, async (from) => {
         const segments = parseClientPath(from);
         const name = segments.at(-1);
@@ -394,19 +406,29 @@ export class FsOperations {
 
         const staging = this.#stagingDir(lease);
         const work = path.join(staging, `${randomUUID()}${COPY_SUFFIX}`);
+        this.#working.add(path.basename(work));
         try {
-          await this.#copyTree(lease, source.abs, source.stats, work);
-          const finalName = uniqueName(name, await takenKeys(dest.abs, destSegments.length === 0));
-          const targetAbs = path.join(dest.abs, finalName);
-          await this.#o.gate.revalidate(lease);
-          if (await exists(targetAbs)) throw new AppError('CONFLICT', 'El destino cambió durante la operación');
-          await rename(work, targetAbs);
-          await syncDirectory(dest.abs);
-          await syncDirectory(staging);
-          return { path: formatClientPath([...destSegments, finalName]), name: finalName };
+          await this.#copyTree(lease, source.abs, source.stats, work).catch((error: unknown) => {
+            // Lo movieron o lo borraron mientras se copiaba.
+            if (errnoOf(error) === 'ENOENT') throw new AppError('CONFLICT', 'El contenido cambió durante la copia');
+            throw error;
+          });
+          return await this.#o.serial.run(async () => {
+            const dest = await resolveInside(lease.dataRoot, destSegments, 'dir'); // pudo moverse
+            const finalName = uniqueName(name, await takenKeys(dest.abs, destSegments.length === 0));
+            const targetAbs = path.join(dest.abs, finalName);
+            await this.#o.gate.revalidate(lease);
+            if (await exists(targetAbs)) throw new AppError('CONFLICT', 'El destino cambió durante la operación');
+            await rename(work, targetAbs);
+            await syncDirectory(dest.abs);
+            await syncDirectory(staging);
+            return { path: formatClientPath([...destSegments, finalName]), name: finalName };
+          });
         } catch (error) {
           await this.#removeStagingTree(lease, work).catch(() => undefined);
           throw error;
+        } finally {
+          this.#working.delete(path.basename(work));
         }
       });
     });
@@ -442,7 +464,7 @@ export class FsOperations {
         for (;;) {
           const { bytesRead } = await input.read(buffer, 0, buffer.length, position);
           if (bytesRead === 0) break;
-          await output.write(buffer, 0, bytesRead, position);
+          await writeAll(output, buffer, bytesRead, position);
           position += bytesRead;
         }
         if (position !== sourceStats.size) throw new AppError('CONFLICT', 'El archivo cambió durante la copia');
@@ -456,10 +478,10 @@ export class FsOperations {
     }
   }
 
-  /** Borra un árbol temporal propio. Solo actúa sobre nombres de copia dentro de staging. */
+  /** Borra un árbol temporal propio. Solo actúa sobre copias y purgas dentro de staging. */
   async #removeStagingTree(lease: VolumeLease, target: string): Promise<void> {
     const staging = this.#stagingDir(lease);
-    if (path.dirname(target) !== staging || !path.basename(target).endsWith(COPY_SUFFIX)) {
+    if (path.dirname(target) !== staging || ![COPY_SUFFIX, PURGE_SUFFIX].some((suffix) => path.basename(target).endsWith(suffix))) {
       throw new Error(`ruta temporal inesperada: ${target}`);
     }
     await rm(target, { recursive: true, force: true });
@@ -473,22 +495,24 @@ export class FsOperations {
    * mueve el elemento con un rename atómico. Si el corte llega entre ambos pasos, el elemento
    * sigue en su sitio y `recover()` retira los metadatos huérfanos.
    */
-  trash(paths: readonly string[], userId: number | null): Promise<ItemResult[]> {
-    return this.#o.serial.run(async () => {
-      const lease = await this.#o.gate.assertWritableVolume();
-      const trashDir = this.#trashDir(lease);
-      await this.#ensureDir(lease, trashDir);
-      return this.#batch(paths, async (from) => {
-        const segments = parseClientPath(from);
-        const name = segments.at(-1);
-        if (name === undefined) throw new AppError('INVALID_PATH', 'No se puede eliminar la carpeta raíz');
+  async trash(paths: readonly string[], userId: number | null): Promise<ItemResult[]> {
+    const lease = await this.#o.gate.assertWritableVolume();
+    const trashDir = this.#trashDir(lease);
+    await this.#o.serial.run(() => this.#ensureDir(lease, trashDir));
+    return this.#batch(paths, async (from) => {
+      const segments = parseClientPath(from);
+      const name = segments.at(-1);
+      if (name === undefined) throw new AppError('INVALID_PATH', 'No se puede eliminar la carpeta raíz');
+      // El tamaño solo informa: medir una carpeta grande puede tardar y no necesita la cola.
+      const measured = await resolveInside(lease.dataRoot, segments, 'any');
+      let size = 0;
+      if (measured.stats.isDirectory()) {
+        for await (const entry of walkTree(measured.abs, measured.stats)) if (entry.stats.isFile()) size += entry.stats.size;
+      } else {
+        size = measured.stats.size;
+      }
+      return this.#o.serial.run(async () => {
         const source = await resolveInside(lease.dataRoot, segments, 'any');
-        let size = 0;
-        if (source.stats.isDirectory()) {
-          for await (const entry of walkTree(source.abs, source.stats)) if (entry.stats.isFile()) size += entry.stats.size;
-        } else {
-          size = source.stats.size;
-        }
         const id = `${this.#clock().getTime().toString().padStart(13, '0')}-${randomBytes(4).toString('hex')}`;
         const entryDir = path.join(trashDir, id);
         const meta: TrashMeta = {
@@ -636,64 +660,86 @@ export class FsOperations {
   }
 
   /** Elimina DEFINITIVAMENTE elementos de la papelera. Es la única ruta de borrado real. */
-  purge(ids: readonly string[]): Promise<number> {
-    return this.#o.serial.run(async () => {
-      const lease = await this.#o.gate.assertWritableVolume();
-      return this.#purge(lease, ids);
-    });
+  async purge(ids: readonly string[]): Promise<number> {
+    return this.#purge(await this.#o.gate.assertWritableVolume(), ids);
   }
 
+  /**
+   * En dos pasos: dentro de la cola, sacar cada elemento de la papelera con un rename (desde ahí ya
+   * no se puede restaurar: ninguna restauración puede cruzarse con el borrado); fuera de ella,
+   * borrarlo, que con muchos archivos tarda. Un corte a mitad lo termina `recover()`; si falla uno,
+   * los demás se borran igual (ya no están en la papelera) y el error se da al final.
+   */
   async #purge(lease: VolumeLease, ids: readonly string[]): Promise<number> {
     const trashDir = this.#trashDir(lease);
-    let removed = 0;
-    for (const id of ids) {
-      if (!TRASH_ID.test(id)) continue;
-      const entryDir = path.join(trashDir, id);
-      let stats: Stats;
-      try {
-        stats = await lstat(entryDir);
-      } catch (error) {
-        if (errnoOf(error) === 'ENOENT') continue;
-        throw error;
+    const staging = this.#stagingDir(lease);
+    const doomed: string[] = [];
+    const moved: string[] = [];
+    const errors: unknown[] = [];
+    try {
+      await this.#o.serial.run(async () => {
+        for (const id of ids) {
+          if (!TRASH_ID.test(id)) continue;
+          const entryDir = path.join(trashDir, id);
+          let stats: Stats;
+          try {
+            stats = await lstat(entryDir);
+          } catch (error) {
+            if (errnoOf(error) === 'ENOENT') continue;
+            throw error;
+          }
+          if (!stats.isDirectory()) continue;
+          await this.#o.gate.revalidate(lease);
+          const target = path.join(staging, `${id}${PURGE_SUFFIX}`);
+          this.#working.add(path.basename(target));
+          doomed.push(target);
+          await rename(entryDir, target);
+          moved.push(target);
+        }
+        if (moved.length === 0) return;
+        await syncDirectory(trashDir);
+        await syncDirectory(staging);
+      }).catch((error: unknown) => {
+        if (moved.length === 0) throw error;
+        errors.push(error);
+      });
+      for (const target of moved) {
+        await this.#o.gate.revalidate(lease);
+        // rm no sigue enlaces simbólicos: borra el enlace, nunca su destino.
+        await rm(target, { recursive: true, force: false }).catch((error: unknown) => errors.push(error));
       }
-      if (!stats.isDirectory()) continue;
-      await this.#o.gate.revalidate(lease);
-      // rm no sigue enlaces simbólicos: borra el enlace, nunca su destino.
-      await rm(entryDir, { recursive: true, force: false });
-      removed += 1;
+      if (moved.length > 0) await syncDirectory(staging);
+      if (errors.length > 0) throw errors[0];
+      return moved.length;
+    } finally {
+      for (const target of doomed) this.#working.delete(path.basename(target));
     }
-    if (removed > 0) await syncDirectory(trashDir);
-    return removed;
   }
 
-  emptyTrash(): Promise<number> {
-    return this.#o.serial.run(async () => {
-      const lease = await this.#o.gate.assertWritableVolume();
-      const ids = await readdir(this.#trashDir(lease)).catch((error: unknown) => {
-        if (errnoOf(error) === 'ENOENT') return [] as string[];
-        throw error;
-      });
-      return this.#purge(lease, ids);
+  async emptyTrash(): Promise<number> {
+    const lease = await this.#o.gate.assertWritableVolume();
+    const ids = await readdir(this.#trashDir(lease)).catch((error: unknown) => {
+      if (errnoOf(error) === 'ENOENT') return [] as string[];
+      throw error;
     });
+    return this.#purge(lease, ids);
   }
 
   /** Elimina lo que lleva en la papelera más que la retención configurada. Solo con disco escribible. */
-  purgeExpired(): Promise<number> {
+  async purgeExpired(): Promise<number> {
     const retention = this.#o.trashRetentionDays;
-    if (retention === null) return Promise.resolve(0);
-    return this.#o.serial.run(async () => {
-      if (this.#o.clockTrusted !== undefined && !(await this.#o.clockTrusted())) return 0;
-      const lease = await this.#o.gate.assertWritableVolume();
-      const now = this.#clock().getTime();
-      const limit = now - retention * 86_400_000;
-      const ids = (await readdir(this.#trashDir(lease)).catch(() => [] as string[])).filter((id) => {
-        if (!TRASH_ID.test(id)) return false;
-        const deleted = Number(id.slice(0, 13));
-        // Fechas «del futuro» (reloj atrasado al eliminar): nunca cuentan como caducadas.
-        return deleted <= now && deleted < limit;
-      });
-      return this.#purge(lease, ids);
+    if (retention === null) return 0;
+    if (this.#o.clockTrusted !== undefined && !(await this.#o.clockTrusted())) return 0;
+    const lease = await this.#o.gate.assertWritableVolume();
+    const now = this.#clock().getTime();
+    const limit = now - retention * 86_400_000;
+    const ids = (await readdir(this.#trashDir(lease)).catch(() => [] as string[])).filter((id) => {
+      if (!TRASH_ID.test(id)) return false;
+      const deleted = Number(id.slice(0, 13));
+      // Fechas «del futuro» (reloj atrasado al eliminar): nunca cuentan como caducadas.
+      return deleted <= now && deleted < limit;
     });
+    return this.#purge(lease, ids);
   }
 
   // ── Recuperación tras un corte ──────────────────────────────────────────────────────────
@@ -702,17 +748,19 @@ export class FsOperations {
    * Resuelve lo que quedó a medias. Nunca borra datos del usuario:
    *  - renombrado en dos pasos interrumpido → se completa (o se usa «nombre (2)» si el destino se ocupó);
    *  - copia interrumpida en staging → se descarta (el original no se tocó);
+   *  - borrado definitivo interrumpido → se termina (la persona ya lo había confirmado);
    *  - entrada de papelera sin elemento (el corte llegó antes del rename) → se retiran sus metadatos.
    */
-  recover(): Promise<void> {
-    return this.#o.serial.run(async () => {
-      const lease = await this.#o.gate.assertWritableVolume();
+  async recover(): Promise<void> {
+    const lease = await this.#o.gate.assertWritableVolume();
+    const abandoned: string[] = [];
+    await this.#o.serial.run(async () => {
       const staging = this.#stagingDir(lease);
       for (const name of await readdir(staging).catch(() => [] as string[])) {
         if (name.endsWith(RENAME_INTENT_SUFFIX)) {
           await this.#recoverRename(lease, path.join(staging, name)).catch(() => undefined);
-        } else if (name.endsWith(COPY_SUFFIX)) {
-          await this.#removeStagingTree(lease, path.join(staging, name)).catch(() => undefined);
+        } else if ((name.endsWith(COPY_SUFFIX) || name.endsWith(PURGE_SUFFIX)) && !this.#working.has(name)) {
+          abandoned.push(path.join(staging, name));
         }
       }
       const trashDir = this.#trashDir(lease);
@@ -726,6 +774,10 @@ export class FsOperations {
         await syncDirectory(trashDir);
       }
     });
+    for (const target of abandoned) {
+      await this.#o.gate.revalidate(lease);
+      await this.#removeStagingTree(lease, target).catch(() => undefined);
+    }
   }
 
   async #recoverRename(lease: VolumeLease, intentFile: string): Promise<void> {

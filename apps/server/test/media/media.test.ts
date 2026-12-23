@@ -160,6 +160,29 @@ describe('visores con ffmpeg y LibreOffice (si están instalados)', () => {
     }
   });
 
+  it('si se cancela la miniatura que pidió el análisis, quien lo esperaba también lo recibe', async (t) => {
+    if (tools.ffmpeg === null || tools.ffprobe === null) return t.skip('ffmpeg no instalado');
+    const h = await createHarness();
+    try {
+      const names = ['1.wav', '2.wav', '3.wav', '4.wav', '5.wav', '6.wav'];
+      for (const name of names) await runTool(tools.ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', path.join(h.dataRoot, name)], { timeoutMs: 60_000 });
+      const service = new MediaService(h.gate, tools);
+      const files = await Promise.all(names.map((name) => service.resolve(`/${name}`)));
+      const last = files.at(-1);
+      assert.ok(last !== undefined);
+      const others = files.slice(0, -1).map((file) => service.info(file)); // ocupan las plazas
+      const thumbnail = new AbortController();
+      const first = service.info(last, thumbnail.signal);
+      const player = service.info(last);
+      thumbnail.abort();
+      await assert.rejects(first);
+      assert.equal((await player).playback !== 'none', true);
+      await Promise.all(others);
+    } finally {
+      await h.dispose();
+    }
+  });
+
   it('un archivo que no es multimedia se rechaza sin colgar el servidor', async (t) => {
     if (tools.ffprobe === null) return t.skip('ffmpeg no instalado');
     const fake = path.join(dir, 'falso.mp4');

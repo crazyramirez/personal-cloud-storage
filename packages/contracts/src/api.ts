@@ -83,6 +83,9 @@ export const FsListQuery = Type.Object(
     path: ClientPath,
     cursor: Type.Optional(Type.String({ pattern: '^[0-9]{1,9}$' })),
     limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })),
+    /** Orden de toda la carpeta, no solo de la página (por defecto, nombre). Las carpetas, siempre antes. */
+    sort: Type.Optional(Type.Union([Type.Literal('name'), Type.Literal('date'), Type.Literal('size'), Type.Literal('type')])),
+    dir: Type.Optional(Type.Union([Type.Literal('asc'), Type.Literal('desc')])),
   },
   { additionalProperties: false },
 );

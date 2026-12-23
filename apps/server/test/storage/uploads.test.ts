@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, stat, truncate, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { AppError } from '../../src/errors.ts';
@@ -240,6 +240,57 @@ describe('subidas reanudables (ADR-0010)', () => {
     assert.equal(stateOf(h, old.id), 'cancelled');
   });
 
+  it('si el temporal quedó más corto de lo confirmado, retrocede en vez de rellenarlo con ceros', async () => {
+    const data = randomBytes(12 * KiB);
+    const first = h.uploads({ checkpointBytes: 4 * KiB });
+    const { id } = await first.create(userId, { path: '/', name: 'corte.bin', size: data.length });
+    await first.append(userId, id, 0, chunksOf(data.subarray(0, 8 * KiB), 4 * KiB));
+    // Corte de luz: la reparación del disco recorta el temporal; el servidor vuelve a arrancar.
+    await truncate(path.join(h.stagingDir, `${id}.part`), 4 * KiB);
+    const second = h.uploads({ checkpointBytes: 4 * KiB });
+    await assert.rejects(second.append(userId, id, 8 * KiB, chunksOf(data.subarray(8 * KiB), 4 * KiB)), (error: unknown) => {
+      return error instanceof AppError && error.code === 'OFFSET_MISMATCH' && error.details?.['offset'] === 4 * KiB;
+    });
+    assert.equal(await second.append(userId, id, 4 * KiB, chunksOf(data.subarray(4 * KiB), 4 * KiB)), data.length);
+    await second.complete(userId, id);
+    assert.deepEqual(await readFile(path.join(h.dataRoot, 'corte.bin')), data);
+  });
+
+  it('retira filas y temporales de subidas terminadas solo pasado un margen amplio', async () => {
+    const uploads = h.uploads();
+    const live = await uploads.create(userId, { path: '/', name: 'viva.bin', size: 10 });
+    const failed = await uploads.create(userId, { path: '/', name: 'fallida.bin', size: 10 });
+    h.db.prepare("UPDATE uploads SET state = 'failed' WHERE id = ?").run(failed.id);
+    const orphan = '00000000-0000-4000-8000-000000000000.part';
+    const speedtest = 'speedtest-00000000-0000-4000-8000-000000000000.tmp';
+    await writeFile(path.join(h.stagingDir, orphan), 'x');
+    await writeFile(path.join(h.stagingDir, speedtest), 'x');
+    await writeFile(path.join(h.stagingDir, 'otra-cosa.part'), 'x');
+    assert.equal(await uploads.cleanupFinished(), 0, 'recién fallida: se conserva');
+    const later = h.uploads({ clock: () => new Date(Date.now() + 31 * 24 * 60 * 60 * 1000) });
+    assert.equal(await later.cleanupFinished(), 3);
+    assert.deepEqual((await readdir(h.stagingDir)).sort(), [`${live.id}.part`, 'otra-cosa.part'].sort(), 'ni la viva ni lo que no reconoce');
+    assert.equal(h.db.prepare('SELECT 1 FROM uploads WHERE id = ?').get(failed.id), undefined);
+    assert.equal(stateOf(h, live.id), 'receiving');
+  });
+
+  it('un temporal completo de una subida fallida no se retira nunca: puede ser el único ejemplar', async () => {
+    const data = randomBytes(8 * KiB);
+    const uploads = h.uploads();
+    const { id } = await uploads.create(userId, { path: '/', name: 'unico.bin', size: data.length });
+    await uploads.append(userId, id, 0, chunksOf(data, 4 * KiB));
+    h.db.prepare("UPDATE uploads SET state = 'failed' WHERE id = ?").run(id);
+    const partial = await uploads.create(userId, { path: '/', name: 'a-medias.bin', size: 8 * KiB });
+    await uploads.append(userId, partial.id, 0, chunksOf(data.subarray(0, 4 * KiB), 4 * KiB));
+    h.db.prepare("UPDATE uploads SET state = 'failed' WHERE id = ?").run(partial.id);
+    const clock = (): Date => new Date(Date.now() + 400 * 24 * 60 * 60 * 1000);
+    assert.equal(await h.uploads({ clock, clockTrusted: async () => false }).cleanupFinished(), 0, 'sin hora fiable no se retira nada');
+    assert.equal(await h.uploads({ clock }).cleanupFinished(), 1);
+    assert.deepEqual(await readFile(path.join(h.stagingDir, `${id}.part`)), data);
+    assert.equal(stateOf(h, id), 'failed', 'su fila dice cómo se llamaba');
+    assert.equal(h.db.prepare('SELECT 1 FROM uploads WHERE id = ?').get(partial.id), undefined);
+  });
+
   describe('recuperación tras un fallo durante el commit (spec §7.2.9)', () => {
     async function leaveCommitting(name: string, data: Buffer): Promise<string> {
       const uploads = h.uploads();
@@ -256,6 +307,20 @@ describe('subidas reanudables (ADR-0010)', () => {
       assert.equal(stateOf(h, id), 'completed');
       assert.deepEqual(await readFile(path.join(h.dataRoot, 'h.bin')), data);
       assert.deepEqual(await readdir(h.stagingDir), []);
+    });
+
+    it('si el disco vuelve a irse a mitad, sigue pendiente y se resuelve la próxima vez', async () => {
+      const data = randomBytes(12 * KiB);
+      const id = await leaveCommitting('flap.bin', data);
+      const uploads = h.uploads();
+      const recovering = uploads.recover();
+      h.gate.disconnect();
+      await assert.rejects(recovering, StorageUnavailableError);
+      assert.equal(stateOf(h, id), 'committing', 'nunca «fallida» por un fallo del disco');
+      h.gate.reconnect();
+      await uploads.recover();
+      assert.equal(stateOf(h, id), 'completed');
+      assert.deepEqual(await readFile(path.join(h.dataRoot, 'flap.bin')), data);
     });
 
     it('da por completada la subida si el rename sí llegó al disco', async () => {

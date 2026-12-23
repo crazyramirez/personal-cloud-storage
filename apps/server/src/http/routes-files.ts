@@ -36,7 +36,7 @@ import { measureDiskSpeed } from '../storage/speedtest.ts';
 import { formatClientPath, parseClientPath, resolveInside } from '../storage/paths.ts';
 import { planZip, streamZip } from '../storage/zip.ts';
 import { ZipJobs } from '../storage/zip-jobs.ts';
-import { contentDisposition, type RouteContext } from './context.ts';
+import { contentDisposition, goneSignal, type RouteContext } from './context.ts';
 
 const API = '/api/v1';
 
@@ -63,6 +63,19 @@ export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): voi
 
   /** Rutas finales de lo que salió bien en un lote (para el índice de búsqueda). */
   const okPaths = (results: readonly ItemResult[]): string[] => results.flatMap((item) => (item.ok && item.path.startsWith('/') ? [item.path] : []));
+
+  /** Solo una carpeta trae contenido que el índice no conoce: con archivos sueltos no hay que recorrer. */
+  const includesFolder = async (paths: readonly string[]): Promise<boolean> => {
+    try {
+      const lease = await guardian.assertReadableVolume();
+      for (const p of paths) {
+        if (await resolveInside(lease.dataRoot, parseClientPath(p), 'dir').then(() => true, () => false)) return true;
+      }
+      return false;
+    } catch {
+      return true; // la operación ya está hecha: ante la duda, se recorre
+    }
+  };
 
   const logBatch = (request: FastifyRequest, userId: number, action: string, results: ItemResult[], target?: string): void => {
     for (const result of results.slice(0, 200)) {
@@ -118,7 +131,7 @@ export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): voi
     const body = request.body as TransferItemsRequest;
     const results = await operations.copy(body.paths, body.destination);
     logBatch(request, session.userId, 'fs.copy', results, body.destination);
-    ctx.indexTouched(okPaths(results), { rescan: true }); // una carpeta copiada trae su contenido
+    ctx.indexTouched(okPaths(results), { rescan: await includesFolder(okPaths(results)) }); // una carpeta copiada trae su contenido
     return { results };
   });
 
@@ -137,22 +150,14 @@ export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): voi
   app.post(`${API}/fs/size`, { schema: { body: FsSizeRequest } }, async (request, reply): Promise<FsSizeResponse> => {
     ctx.user(request);
     const lease = await guardian.assertReadableVolume();
-    const gone = new AbortController();
-    reply.raw.once('close', () => {
-      if (!reply.raw.writableFinished) gone.abort();
-    });
-    return measureSize(lease.dataRoot, (request.body as FsSizeRequest).paths, { signal: gone.signal });
+    return measureSize(lease.dataRoot, (request.body as FsSizeRequest).paths, { signal: goneSignal(reply) });
   });
 
   // Lo mismo, pero una medida por ruta (columna «Tamaño» del listado), con un solo límite de tiempo.
   app.post(`${API}/fs/sizes`, { schema: { body: FsSizeRequest } }, async (request, reply): Promise<FsSizesResponse> => {
     ctx.user(request);
     const lease = await guardian.assertReadableVolume();
-    const gone = new AbortController();
-    reply.raw.once('close', () => {
-      if (!reply.raw.writableFinished) gone.abort();
-    });
-    return measureEach(lease.dataRoot, (request.body as FsSizeRequest).paths, { signal: gone.signal });
+    return measureEach(lease.dataRoot, (request.body as FsSizeRequest).paths, { signal: goneSignal(reply) });
   });
 
   // Búsqueda por nombre en la carpeta y sus subcarpetas (cuadro de búsqueda del explorador). Solo
@@ -166,11 +171,7 @@ export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): voi
     if (ctx.searchIndex !== undefined && ctx.searchIndex.state !== 'ready') {
       await Promise.race([ctx.searchIndex.ensureLoaded(), new Promise((resolve) => setTimeout(resolve, 5_000))]);
     }
-    const gone = new AbortController();
-    reply.raw.once('close', () => {
-      if (!reply.raw.writableFinished) gone.abort();
-    });
-    return searchTree(lease.dataRoot, query.path, query.q, { limit: query.limit, signal: gone.signal, index: ctx.searchIndex });
+    return searchTree(lease.dataRoot, query.path, query.q, { limit: query.limit, signal: goneSignal(reply), index: ctx.searchIndex });
   });
 
   app.get(`${API}/fs/zip`, { schema: { querystring: ZipQuery } }, async (request, reply) => {
@@ -303,7 +304,7 @@ export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): voi
     const body = request.body as TrashIdsRequest;
     const results = await operations.restore(body.ids);
     logBatch(request, session.userId, 'trash.restore', results);
-    ctx.indexTouched(okPaths(results), { rescan: true }); // una carpeta restaurada trae su contenido
+    ctx.indexTouched(okPaths(results), { rescan: await includesFolder(okPaths(results)) }); // una carpeta restaurada trae su contenido
     return { results };
   });
 

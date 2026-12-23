@@ -47,13 +47,16 @@ export type UserView = Static<typeof UserView>;
 export const UserListResponse = Type.Object({ users: Type.Array(UserView) });
 export type UserListResponse = Static<typeof UserListResponse>;
 
+/** Crear cuentas y restablecer contraseñas exige la contraseña de quien lo hace (`currentPassword`). */
+const CurrentPassword = Type.String({ minLength: 1, maxLength: 1024 });
+
 export const CreateUserRequest = Type.Object(
-  { username: Username, password: Password, role: Type.Union([Type.Literal('owner'), Type.Literal('user')]) },
+  { username: Username, password: Password, currentPassword: CurrentPassword, role: Type.Union([Type.Literal('owner'), Type.Literal('user')]) },
   { additionalProperties: false },
 );
 export type CreateUserRequest = Static<typeof CreateUserRequest>;
 
-export const ResetPasswordRequest = Type.Object({ password: Password }, { additionalProperties: false });
+export const ResetPasswordRequest = Type.Object({ password: Password, currentPassword: CurrentPassword }, { additionalProperties: false });
 export type ResetPasswordRequest = Static<typeof ResetPasswordRequest>;
 
 export const UserIdParams = Type.Object({ id: Type.Integer({ minimum: 1 }) });

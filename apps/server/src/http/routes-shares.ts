@@ -10,6 +10,7 @@ import { audit } from '../auth/sessions.ts';
 import { AppError } from '../errors.ts';
 import type { ShareGateway } from '../share/gateway.ts';
 import { stateOf, viewOf, type ShareStore } from '../share/store.ts';
+import type { GuestTransfers } from '../share/transfers.ts';
 import { formatClientPath, parseClientPath, resolveInside } from '../storage/paths.ts';
 import type { RouteContext } from './context.ts';
 
@@ -17,7 +18,7 @@ const API = '/api/v1';
 const RECHECK_MS = 15_000;
 const NEEDS_ACTION = new Set(['needs_login', 'needs_funnel', 'needs_https', 'no_tailscale', 'error']);
 
-export function registerShareRoutes(app: FastifyInstance, ctx: RouteContext, store: ShareStore, gateway: ShareGateway): void {
+export function registerShareRoutes(app: FastifyInstance, ctx: RouteContext, store: ShareStore, gateway: ShareGateway, transfers?: GuestTransfers): void {
   const { db, guardian, clock } = ctx;
 
   /** Estado de la puerta. Si espera algo de la persona (permitir Funnel…), se vuelve a mirar. */
@@ -87,6 +88,7 @@ export function registerShareRoutes(app: FastifyInstance, ctx: RouteContext, sto
     const share = store.get(id);
     if (share === null) throw new AppError('NOT_FOUND', 'Ese enlace no existe');
     const now = clock();
+    transfers?.drop(id); // corta también lo que alguien esté descargando en este momento
     if (stateOf(share, now) === 'active') {
       store.revoke(id, now);
       audit(db, { userId: session.userId, action: 'share.revoke', path: share.path, result: 'ok', ip: request.ip, detail: `enlace ${id}` }, now);

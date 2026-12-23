@@ -334,6 +334,33 @@ describe('API del explorador, papelera, cuenta y passkeys', () => {
     assert.equal(sessions.sessions.filter((item) => item.current).length, 1);
   });
 
+  it('cuentas: crear y restablecer exige la contraseña de quien lo hace; la propia, por su camino', async () => {
+    const nuevo = { username: 'eva', password: 'frase larga de eva', role: 'owner' };
+    assert.equal((await call('POST', '/users', nuevo)).statusCode, 400, 'sin la contraseña no se acepta');
+    assert.equal(code(await call('POST', '/users', { ...nuevo, currentPassword: 'no es la mía' })), 'FORBIDDEN');
+    const created = await call('POST', '/users', { ...nuevo, currentPassword });
+    assert.equal(created.statusCode, 201, created.body);
+    const { id } = created.json() as { id: number };
+    assert.equal(code(await call('POST', `/users/${id}/password`, { password: 'otra frase para eva', currentPassword: 'no es la mía' })), 'FORBIDDEN');
+    assert.equal((await call('POST', `/users/${id}/password`, { password: 'otra frase para eva', currentPassword })).statusCode, 204);
+    const users = (await call('GET', '/users')).json() as { users: Array<{ id: number; username: string }> };
+    const own = users.users.find((item) => item.username === 'ana')?.id;
+    assert.equal(code(await call('POST', `/users/${own}/password`, { password: 'secuestrada por una sesión', currentPassword })), 'CONFLICT');
+    assert.equal((await call('DELETE', `/users/${id}`)).statusCode, 204);
+  });
+
+  it('entrar con una cuenta propia no pone a cero los fallos contra otra', async () => {
+    const attempt = (username: string, password: string) =>
+      app.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { ...CSRF, 'x-forwarded-for': '192.168.1.77' }, remoteAddress: '127.0.0.1', payload: { username, password } });
+    let last = 0;
+    for (let i = 0; i < 11; i += 1) {
+      last = (await attempt('ana', 'incorrecta-incorrecta')).statusCode;
+      if (i % 4 === 0) assert.equal((await attempt('luis', PASSWORD)).statusCode, 200);
+    }
+    assert.equal(last, 429);
+    assert.equal((await attempt('luis', PASSWORD)).statusCode, 200, 'las demás cuentas siguen pudiendo entrar');
+  });
+
   for (const kind of ['es256', 'ed25519'] as const) {
     it(`passkey ${kind}: registrar, entrar sin contraseña y rechazar firmas falsas o reutilizadas`, async () => {
       const authenticator = new SoftAuthenticator(kind);

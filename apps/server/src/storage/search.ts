@@ -97,13 +97,12 @@ export async function searchTree(dataRoot: string, clientPath: string, query: st
   const candidates: string[][] = fromIndex ?? [];
   // Lo creado desde la web después del índice, si cae dentro y coincide.
   if (source !== undefined) {
-    const prefix = keyOf(segments);
+    // Pueden ser decenas de miles: se descarta por texto y solo se analiza lo que coincide.
+    const prefix = segments.length === 0 ? '/' : `${formatClientPath(segments)}/`;
     for (const added of source.added) {
-      const addedSegments = parseClientPath(added);
-      const key = keyOf(addedSegments);
-      const name = foldForSearch(addedSegments.at(-1) ?? '');
-      const inside = prefix === '' ? addedSegments.length > 0 : key.startsWith(`${prefix}/`);
-      if (inside && tokens.every((token) => name.includes(token))) candidates.push(addedSegments);
+      if (!added.startsWith(prefix)) continue;
+      const name = foldForSearch(added.slice(added.lastIndexOf('/') + 1));
+      if (tokens.every((token) => name.includes(token))) candidates.push(parseClientPath(added));
     }
   }
 

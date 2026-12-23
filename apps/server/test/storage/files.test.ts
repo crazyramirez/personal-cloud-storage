@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readdir, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, symlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { AppError } from '../../src/errors.ts';
@@ -151,6 +151,24 @@ describe('explorador sobre un volumen temporal', () => {
     const last = await listDirectory(h.dataRoot, '/', { limit: 10, cursor: '20' });
     assert.equal(last.entries.length, 5);
     assert.equal(last.nextCursor, null);
+  });
+
+  it('ordena la carpeta entera, no cada página por separado', async () => {
+    // El más reciente y el más grande están al final por nombre: solo aparecen en la primera página
+    // si el orden lo aplica el servidor a toda la carpeta.
+    for (let i = 0; i < 12; i++) {
+      const file = path.join(h.dataRoot, `f${String(i).padStart(2, '0')}.${i % 2 === 0 ? 'txt' : 'jpg'}`);
+      await writeFile(file, 'x'.repeat(i + 1));
+      const when = new Date(Date.UTC(2026, 0, 1 + i));
+      await utimes(file, when, when);
+    }
+    await mkdir(path.join(h.dataRoot, 'Zeta'));
+    const names = async (options: Parameters<typeof listDirectory>[2]): Promise<string[]> => (await listDirectory(h.dataRoot, '/', options)).entries.map((entry) => entry.name);
+    assert.deepEqual(await names({ limit: 3, sort: 'date', descending: true }), ['Zeta', 'f11.jpg', 'f10.txt']);
+    assert.deepEqual(await names({ limit: 3, sort: 'date', descending: true, cursor: '3' }), ['f09.jpg', 'f08.txt', 'f07.jpg']);
+    assert.deepEqual(await names({ limit: 3, sort: 'size' }), ['Zeta', 'f00.txt', 'f01.jpg']);
+    assert.deepEqual(await names({ limit: 3, sort: 'type' }), ['Zeta', 'f01.jpg', 'f03.jpg']);
+    assert.deepEqual(await names({ limit: 3, descending: true }), ['Zeta', 'f11.jpg', 'f10.txt']);
   });
 
   it('marca como no portables los nombres que no valen en Windows, sin renombrarlos', async (t) => {

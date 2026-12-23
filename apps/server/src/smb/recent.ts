@@ -24,6 +24,8 @@ import { formatClientPath, parseClientPath } from '../storage/paths.ts';
  * cientos de archivos, así que hacen falta miles de filas para que se vean varias copias.
  */
 export const SMB_RECENT_KEEP = 5000;
+/** Renombrados que se conservan para el índice de búsqueda. */
+export const SMB_RENAMES_KEEP = 5000;
 
 /** Disposiciones de create_file que crean o reescriben un archivo. */
 const WRITE_DISPOSITIONS = new Set(['create', 'overwrite', 'overwrite_if', 'supersede']);
@@ -115,6 +117,13 @@ export interface SmbRecentRow {
   readonly at: string;
 }
 
+/** Cambio de la carpeta de red para el índice de búsqueda. `from`: se renombró o movió desde ahí. */
+export interface SmbChange {
+  readonly path: string;
+  readonly from?: string;
+  readonly at: string;
+}
+
 export class SmbRecentStore {
   readonly #db: Db;
 
@@ -127,16 +136,27 @@ export class SmbRecentStore {
     transaction(this.#db, () => {
       const upsert = this.#db.prepare('INSERT INTO smb_recent (path, at) VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET at = excluded.at');
       const drop = this.#db.prepare('DELETE FROM smb_recent WHERE path = ?');
+      const renamed = this.#db.prepare('INSERT INTO smb_renames (from_path, to_path, at) VALUES (?, ?, ?)');
+      let renames = 0;
       for (const { event, at } of events) {
-        if (event.kind === 'rename' && event.from !== '') drop.run(event.from);
+        if (event.kind === 'rename' && event.from !== '') {
+          drop.run(event.from);
+          renamed.run(event.from, event.path, at);
+          renames += 1;
+        }
         upsert.run(event.path, at);
+      }
+      if (renames > 0) {
+        this.#db.prepare('DELETE FROM smb_renames WHERE id <= (SELECT MAX(id) FROM smb_renames) - ?').run(SMB_RENAMES_KEEP);
       }
       if (cursor !== null) {
         this.#db.prepare("INSERT INTO smb_audit_state (key, value) VALUES ('cursor', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(cursor);
       }
-      this.#db
-        .prepare('DELETE FROM smb_recent WHERE path NOT IN (SELECT path FROM smb_recent ORDER BY at DESC LIMIT ?)')
-        .run(SMB_RECENT_KEEP);
+      if (events.length > 0) {
+        this.#db
+          .prepare('DELETE FROM smb_recent WHERE path NOT IN (SELECT path FROM smb_recent ORDER BY at DESC LIMIT ?)')
+          .run(SMB_RECENT_KEEP);
+      }
     });
   }
 
@@ -149,12 +169,19 @@ export class SmbRecentStore {
     this.#db.prepare("DELETE FROM smb_audit_state WHERE key = 'cursor'").run();
   }
 
-  /** Lo anotado después de `since` (ISO), lo más antiguo primero (para el índice de búsqueda). */
-  since(since: string, limit = 5000): SmbRecentRow[] {
-    return this.#db
-      .prepare('SELECT path, at FROM smb_recent WHERE at > ? ORDER BY at LIMIT ?')
-      .all(since, limit)
-      .map((row) => ({ path: String(row['path']), at: String(row['at']) }));
+  /**
+   * Lo escrito y lo renombrado después de `since` (ISO), en el orden en que pasó (para el índice de
+   * búsqueda). `complete: false` si hubo más de lo que se conserva: se ha perdido parte.
+   */
+  since(since: string): { changes: SmbChange[]; complete: boolean } {
+    const written = this.#db.prepare('SELECT path, at FROM smb_recent WHERE at > ? ORDER BY at').all(since);
+    const renamed = this.#db.prepare('SELECT from_path, to_path, at FROM smb_renames WHERE at > ? ORDER BY id').all(since);
+    const changes: SmbChange[] = [
+      // Primero los renombrados: con la misma hora, la escritura es ya sobre el nombre nuevo.
+      ...renamed.map((row) => ({ path: String(row['to_path']), from: String(row['from_path']), at: String(row['at']) })),
+      ...written.map((row) => ({ path: String(row['path']), at: String(row['at']) })),
+    ].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+    return { changes, complete: written.length < SMB_RECENT_KEEP && renamed.length < SMB_RENAMES_KEEP };
   }
 
   list(limit: number): SmbRecentRow[] {

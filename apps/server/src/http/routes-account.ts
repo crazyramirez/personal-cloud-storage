@@ -31,6 +31,7 @@ import { SUPPORTED_ALGORITHMS, verifyAssertion, verifyRegistration } from '../au
 import { transaction } from '../db/database.ts';
 import { AppError } from '../errors.ts';
 import type { RouteContext } from './context.ts';
+import { addressKey } from './limits.ts';
 
 const API = '/api/v1';
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
@@ -62,16 +63,33 @@ export function registerAccountRoutes(app: FastifyInstance, ctx: RouteContext): 
     return row === undefined ? null : String(row['id']);
   };
 
+  /**
+   * Comprueba la contraseña de quien hace la petición. Lo exigen las acciones que dejarían acceso
+   * permanente a la nube (llaves, cuentas y contraseñas): una sesión robada no basta para eso.
+   */
+  const confirmPassword = async (request: FastifyRequest, password: string, action: string, message = 'La contraseña no es correcta'): Promise<void> => {
+    const session = ctx.user(request);
+    const key = `password:${session.userId}`;
+    ctx.loginLimiter.hit(key, clock().getTime());
+    const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(session.userId);
+    if (row === undefined || !(await verifyPassword(password, String(row['password_hash'])))) {
+      audit(db, { userId: session.userId, action, result: 'denied', ip: request.ip, detail: 'contraseña incorrecta' }, clock());
+      throw new AppError('FORBIDDEN', message);
+    }
+    ctx.loginLimiter.clear(key);
+  };
+
   // ── Errores del cliente ───────────────────────────────────────────────────────────────────
   // Se registran en el diario del servidor (nunca salen de la Pi). Pública porque los fallos
   // pueden ocurrir antes de iniciar sesión; limitada por IP y por tamaño.
   const reports = new Map<string, { count: number; resetAt: number }>();
   app.post(`${API}/client-errors`, { config: { public: true }, schema: { body: ClientErrorReport } }, async (request, reply) => {
     const now = clock().getTime();
-    const entry = reports.get(request.ip);
+    const address = addressKey(request.ip);
+    const entry = reports.get(address);
     if (entry === undefined || entry.resetAt <= now) {
       if (reports.size > 1000) reports.clear();
-      reports.set(request.ip, { count: 1, resetAt: now + 60_000 });
+      reports.set(address, { count: 1, resetAt: now + 60_000 });
     } else if (++entry.count > 10) {
       return reply.status(204).send();
     }
@@ -88,12 +106,7 @@ export function registerAccountRoutes(app: FastifyInstance, ctx: RouteContext): 
   app.post(`${API}/auth/password`, { schema: { body: ChangePasswordRequest } }, async (request, reply) => {
     const session = ctx.user(request);
     const body = request.body as ChangePasswordRequest;
-    ctx.loginLimiter.hit(`password:${session.userId}`, clock().getTime());
-    const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(session.userId);
-    if (row === undefined || !(await verifyPassword(body.currentPassword, String(row['password_hash'])))) {
-      audit(db, { userId: session.userId, action: 'auth.password', result: 'denied', ip: request.ip }, clock());
-      throw new AppError('FORBIDDEN', 'La contraseña actual no es correcta');
-    }
+    await confirmPassword(request, body.currentPassword, 'auth.password', 'La contraseña actual no es correcta');
     const hash = await hashPassword(body.newPassword);
     const current = currentSessionId(request);
     transaction(db, () => {
@@ -102,7 +115,6 @@ export function registerAccountRoutes(app: FastifyInstance, ctx: RouteContext): 
         db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND id != ? AND revoked_at IS NULL').run(clock().toISOString(), session.userId, current ?? '');
       }
     });
-    ctx.loginLimiter.clear(`password:${session.userId}`);
     audit(db, { userId: session.userId, action: 'auth.password', result: 'ok', ip: request.ip }, clock());
     return reply.status(204).send();
   });
@@ -160,13 +172,7 @@ export function registerAccountRoutes(app: FastifyInstance, ctx: RouteContext): 
   app.post(`${API}/auth/passkeys/register/options`, { schema: { body: PasskeyRegisterOptionsRequest } }, async (request): Promise<PasskeyRegisterOptions> => {
     const session = ctx.user(request);
     const { rpId, origin } = relyingParty(request);
-    ctx.loginLimiter.hit(`password:${session.userId}`, clock().getTime());
-    const hashRow = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(session.userId);
-    if (hashRow === undefined || !(await verifyPassword((request.body as PasskeyRegisterOptionsRequest).password, String(hashRow['password_hash'])))) {
-      audit(db, { userId: session.userId, action: 'auth.passkey.add', result: 'denied', ip: request.ip, detail: 'contraseña incorrecta' }, clock());
-      throw new AppError('FORBIDDEN', 'La contraseña no es correcta');
-    }
-    ctx.loginLimiter.clear(`password:${session.userId}`);
+    await confirmPassword(request, (request.body as PasskeyRegisterOptionsRequest).password, 'auth.passkey.add');
     let handle = db.prepare('SELECT webauthn_id FROM users WHERE id = ?').get(session.userId)?.['webauthn_id'];
     if (handle === null || handle === undefined) {
       handle = randomBytes(32).toString('base64url');
@@ -227,7 +233,7 @@ export function registerAccountRoutes(app: FastifyInstance, ctx: RouteContext): 
 
   app.post(`${API}/auth/passkeys/login`, { config: { public: true }, schema: { body: PasskeyLoginRequest } }, async (request, reply): Promise<SessionUser> => {
     const body = request.body as PasskeyLoginRequest;
-    const key = `login:${request.ip}`;
+    const key = `passkey:${addressKey(request.ip)}`;
     ctx.loginLimiter.hit(key, clock().getTime());
     const row = db
       .prepare(
@@ -285,6 +291,7 @@ export function registerAccountRoutes(app: FastifyInstance, ctx: RouteContext): 
   app.post(`${API}/users`, { schema: { body: CreateUserRequest } }, async (request, reply) => {
     const session = ctx.owner(request);
     const body = request.body as CreateUserRequest;
+    await confirmPassword(request, body.currentPassword, 'users.add');
     const hash = await hashPassword(body.password);
     let id: number;
     try {
@@ -300,16 +307,17 @@ export function registerAccountRoutes(app: FastifyInstance, ctx: RouteContext): 
   app.post(`${API}/users/:id/password`, { schema: { params: UserIdParams, body: ResetPasswordRequest } }, async (request, reply) => {
     const session = ctx.owner(request);
     const { id } = request.params as UserIdParams;
-    const hash = await hashPassword((request.body as ResetPasswordRequest).password);
+    const body = request.body as ResetPasswordRequest;
+    if (id === session.userId) throw new AppError('CONFLICT', 'Para tu propia cuenta usa «Cambiar contraseña»');
+    await confirmPassword(request, body.currentPassword, 'users.password');
+    const hash = await hashPassword(body.password);
     transaction(db, () => {
       const changes = Number(db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, id).changes);
       if (changes === 0) throw new AppError('NOT_FOUND', 'Usuario no encontrado');
-      if (id !== session.userId) {
-        // Restablecer la contraseña de otro usuario suele significar cuenta comprometida: se cierran
-        // sus sesiones y se retiran sus llaves de acceso (tendrá que volver a añadirlas).
-        db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(clock().toISOString(), id);
-        db.prepare('DELETE FROM passkeys WHERE user_id = ?').run(id);
-      }
+      // Restablecer la contraseña de otro usuario suele significar cuenta comprometida: se cierran
+      // sus sesiones y se retiran sus llaves de acceso (tendrá que volver a añadirlas).
+      db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(clock().toISOString(), id);
+      db.prepare('DELETE FROM passkeys WHERE user_id = ?').run(id);
     });
     audit(db, { userId: session.userId, action: 'users.password', result: 'ok', ip: request.ip, detail: `usuario ${id}` }, clock());
     return reply.status(204).send();

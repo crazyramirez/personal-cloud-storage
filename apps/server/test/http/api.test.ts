@@ -6,9 +6,10 @@ import { after, before, describe, it } from 'node:test';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import type { ApiErrorBody, FsListResponse, StorageResponse, UploadInitResponse } from '@pcloud/contracts';
 import { hashPassword, verifyPassword } from '../../src/auth/passwords.ts';
-import { consumeSetupToken, createSession, createUser, findSession, issueSetupToken, ownerExists, revokeSession } from '../../src/auth/sessions.ts';
+import { audit, consumeSetupToken, createSession, createUser, findSession, issueSetupToken, ownerExists, pruneAudit, revokeSession } from '../../src/auth/sessions.ts';
 import { openDatabase } from '../../src/db/database.ts';
 import { buildApp, localName } from '../../src/http/app.ts';
+import { addressKey, AttemptLimiter } from '../../src/http/limits.ts';
 import { createHarness, type Harness } from '../support/harness.ts';
 
 const CSRF = { 'x-pcloud-request': '1' };
@@ -55,6 +56,41 @@ describe('contraseñas y sesiones', () => {
     assert.equal(consumeSetupToken(db, second.toLowerCase().replaceAll('-', ' '), now), true);
     assert.equal(consumeSetupToken(db, second, now), false, 'no se puede usar dos veces');
     assert.equal(ownerExists(db), false);
+    db.close();
+  });
+});
+
+describe('límites y registro', () => {
+  it('las direcciones IPv6 se cuentan por red (/64); las IPv4, una a una', () => {
+    assert.equal(addressKey('192.168.1.10'), '192.168.1.10');
+    assert.equal(addressKey('::ffff:192.168.1.10'), '192.168.1.10');
+    assert.equal(addressKey('2001:db8:1:2::10'), addressKey('2001:DB8:1:2:abcd:ef01:2345:6789'));
+    assert.notEqual(addressKey('2001:db8:1:2::10'), addressKey('2001:db8:1:3::10'));
+    assert.equal(addressKey('fe80::1%wlan0'), 'fe80:0:0:0::/64');
+    assert.equal(addressKey('::1'), '0:0:0:0::/64');
+  });
+
+  it('una avalancha de direcciones no borra los bloqueos en vigor', () => {
+    const limiter = new AttemptLimiter(1, 60_000);
+    for (let i = 0; i < 9_500; i += 1) limiter.hit(`vieja-${i}`, 0);
+    limiter.hit('bloqueada', 0);
+    for (let i = 0; i < 1_500; i += 1) limiter.hit(`nueva-${i}`, 1);
+    assert.throws(() => limiter.hit('bloqueada', 2), /Demasiados intentos/);
+  });
+
+  it('una ráfaga de verificaciones hace cola y todas responden', async () => {
+    const hash = await hashPassword(PASSWORD);
+    const results = await Promise.all(Array.from({ length: 6 }, (_, i) => verifyPassword(i % 2 === 0 ? PASSWORD : 'otra', hash)));
+    assert.deepEqual(results, [true, false, true, false, true, false]);
+  });
+
+  it('el registro de actividad conserva solo las últimas líneas', async () => {
+    const db = await openDatabase(':memory:');
+    assert.equal(pruneAudit(db, 10), 0, 'vacío: nada que hacer');
+    for (let i = 0; i < 25; i += 1) audit(db, { action: 'fs.mkdir', path: `/${i}`, result: 'ok' }, new Date());
+    assert.equal(pruneAudit(db, 10), 15);
+    assert.equal(db.prepare('SELECT MIN(path) AS first, COUNT(*) AS n FROM audit_log').get()?.['n'], 10);
+    assert.equal(db.prepare('SELECT path FROM audit_log ORDER BY id DESC LIMIT 1').get()?.['path'], '/24');
     db.close();
   });
 });

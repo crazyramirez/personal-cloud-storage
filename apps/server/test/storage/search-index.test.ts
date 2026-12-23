@@ -139,25 +139,82 @@ describe('índice de nombres para la búsqueda (ADR-0029)', () => {
     service.stop();
   });
 
-  it('diario de la carpeta de red: lo nuevo entra al momento; y se programa un recorrido', async () => {
+  it('renombrar traslada también lo creado después del índice, y un archivo renombrado se encuentra', async () => {
+    const service = new SearchIndex({ gate: h.gate, scanner: async (root) => scanTree(root) });
+    await service.rebuild();
+    service.touched(['/Nueva', '/Nueva/Sub/apuntes.txt']); // creada desde la web
+    service.relocated('/Nueva', '/Trabajo');
+    service.relocated('/Documentos/presupuesto viaje.pdf', '/Documentos/factura.pdf');
+    assert.deepEqual([...service.added].sort(), ['/Documentos/factura.pdf', '/Trabajo', '/Trabajo/Sub/apuntes.txt']);
+    service.stop();
+  });
+
+  it('miles de renombrados no hacen lenta la búsqueda (cada uno cuesta lo mismo que sin ellos)', async () => {
+    const names = ['origen', 'destino'];
+    const parents = [-1, -1];
+    const kinds = [1, 1];
+    for (let i = 0; i < 60_000; i++) {
+      names.push(i < 2_000 ? `carpeta ${i}` : `img_${i}.jpg`);
+      parents.push(i < 2_000 ? 0 : 2 + (i % 2_000));
+      kinds.push(i < 2_000 ? 1 : 0);
+    }
+    const service = new SearchIndex({ gate: h.gate, scanner: async () => ({ builtAt: new Date().toISOString(), names, parents, kinds }) });
+    await service.rebuild();
+    for (let i = 0; i < 2_000; i++) service.relocated(`/origen/carpeta ${i}`, `/destino/carpeta ${i}`);
+    const started = performance.now();
+    const found = service.find(['destino'], searchTokens('img')) ?? [];
+    assert.equal(found.length, 20_000, 'tope de coincidencias');
+    assert.equal(service.find(['origen'], searchTokens('img'))?.length, 0);
+    assert.ok(performance.now() - started < 1_500, `tardó ${Math.round(performance.now() - started)} ms`);
+    service.stop();
+  });
+
+  it('una carpeta que el índice situaría dentro de sí misma no lo bloquea: se vuelve a recorrer', async () => {
+    const index = new NameIndex({ builtAt: '2026-11-24T10:00:00.000Z', names: ['A', 'B'], parents: [-1, 0], kinds: [1, 1] });
+    // En el disco B ya no estaba dentro de A (se movió por otro lado) y A se mueve dentro de B.
+    assert.equal(index.relocate(['A'], ['A', 'B', 'A']), 'stale');
+    assert.deepEqual(find(index, [], 'b'), ['/A/B']);
+    assert.equal(index.relocate(['No está'], ['X']), 'unknown');
+  });
+
+  it('diario de la carpeta de red: lo nuevo y lo renombrado entran al momento, sin recorrer el disco', async () => {
     let scans = 0;
     const since: string[] = [];
+    let complete = true;
     const service = new SearchIndex({
       gate: h.gate,
       scanner: async (root) => (scans++, scanTree(root)),
+      settleMs: 0,
+      minGapMs: 0,
       changes: (from) => {
         since.push(from);
-        return since.length === 1 ? { paths: ['/DEV_Backup_Studio/PC/nuevo viaje.txt'], last: '2099-01-01T00:00:00.000Z' } : { paths: [], last: null };
+        if (since.length > 1) return { changes: [], complete };
+        return {
+          changes: [
+            { path: '/DEV_Backup_Studio/PC/nuevo viaje.txt', at: '2098-01-01T00:00:00.000Z' },
+            { path: '/Álbumes', from: '/Fotos', at: '2099-01-01T00:00:00.000Z' },
+          ],
+          complete,
+        };
       },
       startDelayMs: 3_600_000,
     });
+    service.pollChanges();
+    assert.deepEqual(since, [], 'sin índice no se lee el diario: se leerá desde su hora');
     await service.rebuild();
     scans = 0;
     service.pollChanges();
     assert.ok(service.added.has('/DEV_Backup_Studio/PC/nuevo viaje.txt'));
-    assert.equal(since[0], service.builtAt, 'desde que se hizo el índice');
+    assert.deepEqual(service.find(['Álbumes'], searchTokens('atardecer'))?.length, 1, 'la carpeta renombrada por la red conserva su contenido');
+    assert.equal(since[0], service.builtAt, 'desde que se empezó el índice');
     service.pollChanges();
     assert.equal(since[1], '2099-01-01T00:00:00.000Z', 'después, desde lo último leído');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(scans, 0, 'usar la carpeta de red no obliga a recorrer el disco');
+    complete = false; // hubo más cambios de los que se guardan
+    service.pollChanges();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(scans, 1);
     // Lo creado desde la web no obliga a recorrer; copiar o restaurar una carpeta, sí.
     const web = new SearchIndex({ gate: h.gate, scanner: async (root) => (scans++, scanTree(root)), settleMs: 0, minGapMs: 0, startDelayMs: 3_600_000 });
     await web.rebuild();
@@ -170,6 +227,49 @@ describe('índice de nombres para la búsqueda (ADR-0029)', () => {
     assert.equal(scans, 1);
     service.stop();
     web.stop();
+  });
+
+  it('entre recorridos pasa un tiempo proporcional a lo que tardan, también con cambios continuos o fallos', async () => {
+    let now = Date.parse('2026-12-01T00:00:00Z');
+    const MIN = 60_000;
+    const starts: number[] = [];
+    let fail = false;
+    const service = new SearchIndex({
+      gate: h.gate,
+      now: () => now,
+      scanner: async (root) => {
+        starts.push(now);
+        now += 6 * MIN; // el recorrido dura 6 minutos
+        if (fail) throw new Error('fallo');
+        return scanTree(root, { now: () => new Date(now - 6 * MIN) });
+      },
+    });
+    const hours = async (count: number): Promise<number> => {
+      starts.length = 0;
+      for (const until = now + count * 60 * MIN; now < until; now += 5 * MIN) {
+        service.touched(['/x'], { rescan: true });
+        await service.tick();
+      }
+      return starts.length;
+    };
+    await service.tick();
+    assert.ok((await hours(24)) <= 4, 'con 6 min por recorrido, no más de uno cada 6 h');
+    fail = true;
+    assert.ok((await hours(48)) <= 5, 'si falla, cada vez espera más');
+    service.stop();
+  });
+
+  it('al cargar el índice guardado se renueva si hubo cambios desde la web que solo estaban en memoria', async () => {
+    const first = new SearchIndex({ gate: h.gate, scanner: async (root) => scanTree(root) });
+    await first.rebuild();
+    first.stop();
+    let scans = 0;
+    const asked: string[] = [];
+    const second = new SearchIndex({ gate: h.gate, scanner: async (root) => (scans++, scanTree(root)), webChangedSince: (since) => (asked.push(since), true) });
+    await second.tick();
+    assert.deepEqual(asked, [first.builtAt]);
+    assert.equal(scans, 1);
+    second.stop();
   });
 
   it('el proceso aparte de verdad: recorre y devuelve el mismo índice', async () => {

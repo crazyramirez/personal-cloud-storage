@@ -68,6 +68,7 @@ import { volumeSpace } from '../storage/space.ts';
 import { StorageUnavailableError, toPublicStatus } from '../storage/storage-guardian.ts';
 import type { UploadManager } from '../storage/uploads.ts';
 import { contentDisposition, parseRange, type GuardianLike, type RouteContext } from './context.ts';
+import { addressKey, AttemptLimiter } from './limits.ts';
 import type { BackupService } from '../backup/service.ts';
 import type { ResourceMonitor } from '../system/resources.ts';
 import type { PowerAgent } from '../system/power.ts';
@@ -79,6 +80,7 @@ import { registerBackupRoutes } from './routes-backup.ts';
 import { registerShareRoutes } from './routes-shares.ts';
 import type { ShareGateway } from '../share/gateway.ts';
 import type { ShareStore } from '../share/store.ts';
+import type { GuestTransfers } from '../share/transfers.ts';
 import type { SearchIndex } from '../storage/search-index.ts';
 import { registerSystemRoutes } from './routes-system.ts';
 import { registerFileRoutes } from './routes-files.ts';
@@ -123,7 +125,7 @@ export interface AppDeps {
   /** Emparejar ordenadores con la carpeta de red (opcional, ADR-0022). */
   readonly pairing?: PairingService;
   /** Enlaces para compartir con invitados (opcional: sin ellos no hay rutas /shares). */
-  readonly shares?: { readonly store: ShareStore; readonly gateway: ShareGateway };
+  readonly shares?: { readonly store: ShareStore; readonly gateway: ShareGateway; readonly transfers?: GuestTransfers };
   /** Índice de nombres para la búsqueda (opcional, ADR-0029). */
   readonly searchIndex?: SearchIndex;
 }
@@ -133,39 +135,6 @@ const API = '/api/v1';
 /** Nombre con el que el servidor se anuncia por mDNS (avahi publica `<hostname>.local`). */
 export const localName = (): string => `${hostname().split('.')[0]!.toLowerCase()}.local`;
 const VOLUME_ERRNOS = new Set(['EIO', 'ENODEV', 'ENXIO', 'EROFS', 'ESTALE', 'ENOTCONN']);
-
-/** Límite de intentos en memoria por clave (IP). */
-class AttemptLimiter {
-  readonly #max: number;
-  readonly #windowMs: number;
-  readonly #hits = new Map<string, { count: number; resetAt: number }>();
-
-  constructor(max: number, windowMs: number) {
-    this.#max = max;
-    this.#windowMs = windowMs;
-  }
-
-  /** Registra un intento; lanza RATE_LIMITED si se supera el máximo en la ventana. */
-  hit(key: string, now: number): void {
-    const entry = this.#hits.get(key);
-    if (entry === undefined || entry.resetAt <= now) {
-      if (this.#hits.size > 10_000) this.#hits.clear();
-      this.#hits.set(key, { count: 1, resetAt: now + this.#windowMs });
-      return;
-    }
-    entry.count += 1;
-    if (entry.count > this.#max) {
-      throw new AppError('RATE_LIMITED', 'Demasiados intentos. Espera unos minutos y vuelve a probar.', {
-        retryable: true,
-        details: { retryAfterSeconds: Math.ceil((entry.resetAt - now) / 1000) },
-      });
-    }
-  }
-
-  clear(key: string): void {
-    this.#hits.delete(key);
-  }
-}
 
 interface ErrorShape {
   readonly status: number;
@@ -215,6 +184,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const { config, db, guardian, uploads } = deps;
   const clock = deps.clock ?? (() => new Date());
   const loginLimiter = new AttemptLimiter(10, 10 * 60 * 1000);
+  // Tope por dirección, sea cual sea la cuenta: entrar con una cuenta propia pone a cero los fallos
+  // de ESA cuenta, nunca los que se llevan acumulados contra las demás.
+  const addressLimiter = new AttemptLimiter(40, 10 * 60 * 1000);
 
   const app = Fastify({
     logger: deps.logger === false ? false : { level: config.server.logLevel },
@@ -317,7 +289,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   }));
 
   app.post(`${API}/setup/owner`, { config: { public: true }, schema: { body: SetupOwnerRequest } }, async (request, reply): Promise<SessionUser> => {
-    loginLimiter.hit(`setup:${request.ip}`, clock().getTime());
+    loginLimiter.hit(`setup:${addressKey(request.ip)}`, clock().getTime());
     const body = request.body as SetupOwnerRequest;
     if (ownerExists(db)) throw new AppError('CONFLICT', 'La cuenta de propietario ya existe');
     const passwordHash = await hashPassword(body.password);
@@ -339,9 +311,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   });
 
   app.post(`${API}/auth/login`, { config: { public: true }, schema: { body: Credentials } }, async (request, reply): Promise<SessionUser> => {
-    const key = `login:${request.ip}`;
-    loginLimiter.hit(key, clock().getTime());
     const body = request.body as Credentials;
+    const address = addressKey(request.ip);
+    const key = `login:${address}|${body.username.toLowerCase()}`;
+    addressLimiter.hit(address, clock().getTime());
+    loginLimiter.hit(key, clock().getTime());
     const found = findUserForLogin(db, body.username);
     const valid = found === null ? (await burnVerification(body.password), false) : await verifyPassword(body.password, found.passwordHash);
     if (found === null || !valid) {
@@ -349,6 +323,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       throw new AppError('UNAUTHENTICATED', 'Usuario o contraseña incorrectos');
     }
     loginLimiter.clear(key);
+    addressLimiter.forgive(address);
     startSession(request, reply, found.id);
     audit(db, { userId: found.id, action: 'auth.login', result: 'ok', ip: request.ip }, clock());
     const session = findUserRole(db, found.id);
@@ -372,7 +347,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   app.get(`${API}/fs/list`, { schema: { querystring: FsListQuery } }, async (request) => {
     const query = request.query as FsListQuery;
     const lease = await guardian.assertReadableVolume();
-    return listDirectory(lease.dataRoot, query.path, { cursor: query.cursor, limit: query.limit });
+    return listDirectory(lease.dataRoot, query.path, { cursor: query.cursor, limit: query.limit, sort: query.sort, descending: query.dir === 'desc' });
   });
 
   app.post(`${API}/fs/folders`, { schema: { body: CreateFolderRequest } }, async (request, reply) => {
@@ -528,7 +503,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerMediaRoutes(app, ctx);
   registerAccountRoutes(app, ctx);
   if (deps.backup !== undefined) registerBackupRoutes(app, ctx, deps.backup);
-  if (deps.shares !== undefined) registerShareRoutes(app, ctx, deps.shares.store, deps.shares.gateway);
+  if (deps.shares !== undefined) registerShareRoutes(app, ctx, deps.shares.store, deps.shares.gateway, deps.shares.transfers);
   registerSystemRoutes(app, ctx);
   if (deps.pairing !== undefined) {
     const pairingLimiter = new AttemptLimiter(10, 10 * 60 * 1000);
@@ -536,7 +511,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       db,
       clock,
       host: localName,
-      limit: (ip) => pairingLimiter.hit(`pairing:${ip}`, clock().getTime()),
+      limit: (ip) => pairingLimiter.hit(`pairing:${addressKey(ip)}`, clock().getTime()),
     });
   }
   // ── Reiniciar y apagar (propietario, ADR-0020) ────────────────────────────────────────────

@@ -58,7 +58,7 @@ export class MediaService {
   readonly #probeLimiter = new Limiter(2);
   readonly #office = new Limiter(1);
   readonly #streams = new Limiter(MAX_STREAMS);
-  readonly #probes = new Map<string, Promise<MediaInfo>>();
+  readonly #probes = new Map<string, { readonly result: Promise<MediaInfo>; readonly signal: AbortSignal | undefined }>();
 
   readonly #space: SpacePolicy;
 
@@ -95,16 +95,33 @@ export class MediaService {
     return { abs: file.abs, rel: segments.join('/'), name, size: file.stats.size, mtimeMs: file.stats.mtimeMs, lease };
   }
 
-  info(file: ResolvedFile): Promise<MediaInfo> {
+  /**
+   * El resultado se comparte entre peticiones. Si quien inició el análisis se va antes de que empiece,
+   * quien lo esperaba también lo pide de nuevo: que una miniatura se cancele no puede dejar sin vídeo a
+   * un reproductor.
+   */
+  async info(file: ResolvedFile, signal?: AbortSignal): Promise<MediaInfo> {
     const key = `${file.rel}\0${file.size}\0${file.mtimeMs}`;
-    let pending = this.#probes.get(key);
-    if (pending === undefined) {
-      pending = this.#probeLimiter.run(() => probe(this.#tools, file.abs, file.name));
-      this.#probes.set(key, pending);
-      if (this.#probes.size > 500) this.#probes.delete(this.#probes.keys().next().value as string);
-      pending.catch(() => this.#probes.delete(key));
+    for (;;) {
+      const shared = this.#probes.get(key);
+      if (shared === undefined) return this.#startProbe(key, file, signal);
+      try {
+        return await shared.result;
+      } catch (error) {
+        if (shared.signal?.aborted !== true || signal?.aborted === true) throw error;
+      }
     }
-    return pending;
+  }
+
+  #startProbe(key: string, file: ResolvedFile, signal: AbortSignal | undefined): Promise<MediaInfo> {
+    const result = this.#probeLimiter.run(() => probe(this.#tools, file.abs, file.name), signal);
+    const entry = { result, signal };
+    this.#probes.set(key, entry);
+    if (this.#probes.size > 500) this.#probes.delete(this.#probes.keys().next().value as string);
+    result.catch(() => {
+      if (this.#probes.get(key) === entry) this.#probes.delete(key);
+    });
+    return result;
   }
 
   /** Flujo reproducible por el navegador. Devuelve null si ya hay demasiados en curso. */
@@ -124,12 +141,12 @@ export class MediaService {
     }
   }
 
-  async #cachedOrBuild(file: ResolvedFile, kind: 'thumbs' | 'images', variant: string, build: () => Promise<Buffer>): Promise<Served> {
+  async #cachedOrBuild(file: ResolvedFile, kind: 'thumbs' | 'images', variant: string, build: () => Promise<Buffer>, signal?: AbortSignal): Promise<Served> {
     const cacheDir = this.#cacheDir(file.lease);
     const key = cacheKey(file.rel, file.size, file.mtimeMs, variant);
     const hit = await readCached(cacheDir, kind, key, 'jpg');
     if (hit !== null) return { file: hit.file, size: hit.size, contentType: 'image/jpeg' };
-    const buffer = await this.#thumbs.run(build);
+    const buffer = await this.#thumbs.run(build, signal);
     try {
       const writable = await this.#gate.assertWritableVolume();
       await this.#gate.revalidate(writable);
@@ -140,21 +157,22 @@ export class MediaService {
     return { buffer, size: buffer.length, contentType: 'image/jpeg' };
   }
 
-  async thumbnail(file: ResolvedFile, size: number): Promise<Served> {
+  /** `signal`: si quien la pidió se va (cambia de carpeta) antes de que le toque, no se genera. */
+  async thumbnail(file: ResolvedFile, size: number, signal?: AbortSignal): Promise<Served> {
     const kind = viewerKind(file.name);
     if (kind !== 'image' && kind !== 'video' && kind !== 'audio') throw new AppError('UNSUPPORTED_MEDIA', 'Sin vista previa para este tipo de archivo');
     if (file.size === 0) throw new AppError('UNSUPPORTED_MEDIA', 'El archivo está vacío');
     // La duración (para elegir el fotograma) se obtiene ANTES de ocupar una plaza de miniaturas.
-    const duration = kind === 'video' ? ((await this.info(file).catch(() => null))?.duration ?? null) : null;
-    return this.#cachedOrBuild(file, 'thumbs', `thumb-${size}`, () => makeThumbnail(this.#tools, file.abs, kind, size, duration));
+    const duration = kind === 'video' ? ((await this.info(file, signal).catch(() => null))?.duration ?? null) : null;
+    return this.#cachedOrBuild(file, 'thumbs', `thumb-${size}`, () => makeThumbnail(this.#tools, file.abs, kind, size, duration), signal);
   }
 
-  image(file: ResolvedFile): Promise<Served> {
-    return this.#cachedOrBuild(file, 'images', 'image-2560', () => convertImage(this.#tools, file.abs));
+  image(file: ResolvedFile, signal?: AbortSignal): Promise<Served> {
+    return this.#cachedOrBuild(file, 'images', 'image-2560', () => convertImage(this.#tools, file.abs), signal);
   }
 
   /** Documento de oficina → PDF (caché en el HDD). Requiere disco escribible. */
-  async office(file: ResolvedFile): Promise<Served> {
+  async office(file: ResolvedFile, signal?: AbortSignal): Promise<Served> {
     const cacheDir = this.#cacheDir(file.lease);
     const key = cacheKey(file.rel, file.size, file.mtimeMs, 'office-pdf');
     const hit = await readCached(cacheDir, 'docs', key, 'pdf');
@@ -174,7 +192,7 @@ export class MediaService {
       } finally {
         await removeWork(cacheDir, output).catch(() => undefined);
       }
-    });
+    }, signal);
   }
 
   /** Poda la caché de vistas previas (housekeeping, con disco escribible). */

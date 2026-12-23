@@ -523,6 +523,19 @@ describe('StorageGuardian — disco que deja de responder (incidente 2026-11-14)
   });
 });
 
+describe('StorageGuardian — proceso ocupado', () => {
+  it('si lo que se para es el propio proceso, no da por bloqueado un disco sano', async () => {
+    const world = healthyWorld();
+    const guardian = createGuardian(world, { probeTimeoutMs: 100 });
+    assert.equal((await guardian.check()).state, 'READY');
+    const checking = guardian.check();
+    await Promise.resolve();
+    const until = performance.now() + 400;
+    while (performance.now() < until); // un cálculo largo bloquea el bucle más que el plazo
+    assert.equal((await checking).state, 'READY');
+  });
+});
+
 describe('StorageGuardian — validación de opciones', () => {
   const base = healthyWorld();
   const cases: Array<[string, Partial<StorageGuardianOptions>]> = [

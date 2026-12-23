@@ -356,12 +356,23 @@ export class StorageGuardian {
       (evaluation) => evaluation,
       (error: unknown) => classifyUnexpected(error),
     );
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    // El plazo se cuenta a trozos: si lo que se ha parado es ESTE proceso (un cálculo largo, el
+    // equipo suspendido), un trozo que llega tarde cuenta como uno solo. Sin esto, un disco sano se
+    // daría por bloqueado sin haber tenido ocasión de responder.
+    const slice = Math.max(5, limit / 8);
+    let timer: ReturnType<typeof setInterval> | undefined;
     const timedOut = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), limit);
+      let waited = 0;
+      let last = performance.now();
+      timer = setInterval(() => {
+        const now = performance.now();
+        waited += Math.min(now - last, slice * 1.5);
+        last = now;
+        if (waited >= limit) resolve(null);
+      }, slice);
     });
     const evaluation = await Promise.race([running, timedOut]);
-    clearTimeout(timer);
+    clearInterval(timer);
     if (evaluation === null) {
       // La sonda sigue esperando al kernel. Se recuerda para no apilar más y su resultado tardío
       // se descarta (puede estar obsoleto); la siguiente comprobación tras liberarse es la buena.

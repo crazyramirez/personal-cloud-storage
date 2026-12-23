@@ -5,7 +5,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open, rename, stat, unlink } from 'node:fs/promises';
+import { open, rename, stat, unlink, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 
 const FSYNC_UNSUPPORTED = new Set(['EINVAL', 'ENOTSUP', 'EOPNOTSUPP']);
@@ -24,6 +24,19 @@ export async function syncDirectory(dir: string): Promise<void> {
     if (!FSYNC_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? '')) throw error;
   } finally {
     await handle.close();
+  }
+}
+
+/**
+ * Escribe el bloque ENTERO en `position`. `write` puede escribir menos de lo pedido sin dar error (el
+ * disco se llena a mitad del bloque): dar el bloque por escrito dejaría un archivo truncado.
+ */
+export async function writeAll(handle: FileHandle, buffer: Uint8Array, length: number, position: number): Promise<void> {
+  let done = 0;
+  while (done < length) {
+    const { bytesWritten } = await handle.write(buffer, done, length - done, position + done);
+    if (bytesWritten === 0) throw Object.assign(new Error('el disco no admite más datos'), { code: 'ENOSPC' });
+    done += bytesWritten;
   }
 }
 

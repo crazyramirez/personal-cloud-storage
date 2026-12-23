@@ -10,7 +10,7 @@
 import { access, readFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { issueSetupToken, ownerExists, purgeExpiredSessions } from './auth/sessions.ts';
+import { contentChangedSince, issueSetupToken, ownerExists, pruneAudit, purgeExpiredSessions } from './auth/sessions.ts';
 import { createGuardian, reportCliError } from './cli/common.ts';
 import { loadConfig } from './config/config.ts';
 import { openDatabase } from './db/database.ts';
@@ -25,6 +25,7 @@ import { PairingService } from './system/pairing.ts';
 import { FileGatewayAgent, GUEST_SOCKET, ShareGateway, type GatewayLogger } from './share/gateway.ts';
 import { buildGuestApp } from './share/guest-app.ts';
 import { ShareStore } from './share/store.ts';
+import { GuestTransfers } from './share/transfers.ts';
 import { MediaService } from './media/service.ts';
 import { FsOperations } from './storage/operations.ts';
 import { relocatePaths } from './storage/relocate.ts';
@@ -69,22 +70,22 @@ async function main(): Promise<void> {
   const smbRecent = new SmbRecentStore(db);
   const searchIndex = new SearchIndex({
     gate: guardian,
-    changes: (since) => {
-      const rows = smbRecent.since(since);
-      return { paths: rows.map((row) => row.path), last: rows.at(-1)?.at ?? null };
-    },
+    changes: (since) => smbRecent.since(since),
+    webChangedSince: (since) => contentChangedSince(db, since),
+    minGapMs: config.indexer.scanIntervalMinutes * 60_000,
     log: { info: (o, m) => indexLog.info(o, m), warn: (o, m) => indexLog.warn(o, m) },
   });
   // Una sola cola para todo lo que elige nombres y hace rename: subidas y explorador.
   const serial = new SerialQueue();
+  // systemd-timesyncd crea este fichero cuando ha sincronizado la hora con la red.
+  const clockTrusted = (): Promise<boolean> => access('/run/systemd/timesync/synchronized').then(() => true, () => false);
   const operations = new FsOperations({
     gate: guardian,
     serial,
     minFreePercent: config.storage.minFreePercent,
     minFreeBytes: config.storage.minFreeBytes,
     trashRetentionDays: config.trash.enabled ? config.trash.retentionDays : null,
-    // systemd-timesyncd crea este fichero cuando ha sincronizado la hora con la red.
-    clockTrusted: () => access('/run/systemd/timesync/synchronized').then(() => true, () => false),
+    clockTrusted,
     relocated: (from, to) => {
       searchIndex.relocated(from, to);
       relocatePaths(db, from, to);
@@ -99,6 +100,7 @@ async function main(): Promise<void> {
     chunkSize: config.transfers.chunkSizeMib * MiB,
     maxChunkSize: Math.max(config.transfers.chunkSizeMib, 16) * MiB,
     checkpointBytes: 64 * MiB,
+    clockTrusted,
     ttlMs: config.transfers.stagingTtlHours * HOUR,
     minFreePercent: config.storage.minFreePercent,
     minFreeBytes: config.storage.minFreeBytes,
@@ -113,24 +115,30 @@ async function main(): Promise<void> {
     mountpoint: BACKUP_MOUNTPOINT,
     sourceRoot: path.resolve(config.storage.mountpoint, config.storage.rootRelative),
     sourceReady: () => guardian.current.state === 'READY' || guardian.current.state === 'READ_ONLY',
+    openSource: async () => {
+      const lease = await guardian.assertReadableVolume();
+      return () => guardian.revalidate(lease);
+    },
     log: { info: (o, m) => backupLog.info(o, m), warn: (o, m) => backupLog.warn(o, m), error: (o, m) => backupLog.error(o, m) },
   });
   const resources = new ResourceMonitor();
   resources.start();
   // Enlaces para invitados (ADR-0018): Funnel solo se publica mientras haya alguno activo.
   const shareStore = new ShareStore(db);
+  const guestTransfers = new GuestTransfers();
   let gatewayLog: GatewayLogger = console as unknown as GatewayLogger;
   const gateway = new ShareGateway({
     agent: new FileGatewayAgent(),
-    activeCount: () => shareStore.countActive(new Date()),
+    // También mientras alguien termina de descargar: apagarla al agotarse el enlace la cortaría.
+    activeCount: () => shareStore.countActive(new Date()) + guestTransfers.holding(Date.now()),
     log: { info: (o, m) => gatewayLog.info(o, m), warn: (o, m) => gatewayLog.warn(o, m) },
   });
   const volumeRepair = new FileVolumeRepairAgent();
-  const app = await buildApp({ config, db, guardian, uploads, operations, media, release, backup, resources, shares: { store: shareStore, gateway }, power: new FilePowerAgent(), volumeRepair, pairing: new PairingService(), version, searchIndex });
+  const app = await buildApp({ config, db, guardian, uploads, operations, media, release, backup, resources, shares: { store: shareStore, gateway, transfers: guestTransfers }, power: new FilePowerAgent(), volumeRepair, pairing: new PairingService(), version, searchIndex });
   backupLog = app.log;
   gatewayLog = app.log;
   indexLog = app.log;
-  const guest = await buildGuestApp({ db, store: shareStore, guardian, media, logLevel: config.server.logLevel, onShareChanged: () => void gateway.reconcile() });
+  const guest = await buildGuestApp({ db, store: shareStore, guardian, media, logLevel: config.server.logLevel, transfers: guestTransfers, onShareChanged: () => void gateway.reconcile() });
   app.log.info({ ffmpeg: tools.ffmpeg !== null, office: tools.soffice !== null, hwEncoder: tools.hwEncoder }, 'visores');
 
   // Reconciliar el diario de subidas cada vez que el volumen pasa a READY (spec §3.4.9): primero
@@ -158,9 +166,16 @@ async function main(): Promise<void> {
   searchIndex.start();
 
   const housekeeping = setInterval(() => {
-    purgeExpiredSessions(db, new Date());
-    shareStore.purge(new Date());
+    try {
+      purgeExpiredSessions(db, new Date());
+      pruneAudit(db);
+      shareStore.purge(new Date());
+    } catch (error) {
+      // Tarjeta llena o en solo lectura: los archivos del disco tienen que seguir accesibles.
+      app.log.error({ err: error }, 'no se pudo limpiar la base de datos');
+    }
     if (guardian.current.state === 'READY') {
+      uploads.cleanupFinished().catch((error: unknown) => app.log.warn({ err: error }, 'no se pudieron retirar restos de subidas'));
       uploads.cleanupExpired().catch((error: unknown) => app.log.warn({ err: error }, 'no se pudieron limpiar subidas caducadas'));
       operations.purgeExpired().catch((error: unknown) => app.log.warn({ err: error }, 'no se pudo vaciar la papelera caducada'));
       media.prune().catch((error: unknown) => app.log.warn({ err: error }, 'no se pudo podar la caché de vistas previas'));

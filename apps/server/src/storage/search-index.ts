@@ -11,10 +11,11 @@
  *    nunca en la microSD, y solo con el volumen escribible y el mismo lease de principio a fin.
  *    Al arrancar se carga de ahí: la búsqueda funciona desde el primer momento.
  *  - Se mantiene al día como Spotlight o Windows Search, con los diarios de cambios que ya hay
- *    (ADR-0030): lo creado desde la web y lo que anota Samba de la carpeta de red entra al momento;
- *    renombrar o mover desde la web traslada la carpeta en el índice sin recorrer nada. El recorrido
- *    completo queda como red de seguridad: una vez al día y, si la carpeta de red tuvo actividad
- *    (puede haber renombrado algo), como mucho una vez por hora.
+ *    (ADR-0030, ADR-0036): lo creado desde la web y lo que anota Samba de la carpeta de red entra al
+ *    momento; renombrar o mover, desde la web o por la carpeta de red, traslada la carpeta en el
+ *    índice sin recorrer nada. El recorrido completo queda como red de seguridad: una vez al día y
+ *    cuando los diarios no bastan (se copió una carpeta entera, se perdió parte de lo anotado), con
+ *    una separación proporcional a lo que tarda: el disco nunca se pasa el día recorriéndose.
  *  - Es solo una pista: cada resultado se comprueba en el disco antes de devolverlo (storage/
  *    search.ts). Un índice viejo nunca muestra algo que ya no existe, y una ausencia en el índice
  *    nunca se trata como un borrado.
@@ -43,11 +44,19 @@ const FORMAT = 1;
 const INDEX_DIR = 'search';
 const INDEX_FILE = 'index-v1.json';
 
+/** Carpetas ilegibles que se toleran: con más, lo que falla es el disco y el recorrido no vale. */
+const MAX_UNREADABLE_DIRS = 100;
+
 /**
  * Recorre el árbol por niveles, solo leyendo y sin seguir enlaces (lo usa el proceso aparte).
- * Las carpetas que no se pueden leer se saltan; un error de E/S del disco corta el recorrido.
+ * Las carpetas que no se pueden leer se saltan (también por un sector dañado: una sola carpeta no
+ * puede dejar sin búsqueda a las demás); si falla la raíz o fallan muchas, se corta.
+ * `builtAt` es la hora de INICIO: lo que cambie durante el recorrido puede no haberse visto y tiene
+ * que volver a leerse de los diarios.
  */
 export async function scanTree(dataRoot: string, options: { signal?: AbortSignal; now?: () => Date } = {}): Promise<IndexData> {
+  const builtAt = (options.now ?? (() => new Date()))().toISOString();
+  let unreadable = 0;
   const names: string[] = [];
   const parents: number[] = [];
   const kinds: number[] = [];
@@ -60,7 +69,8 @@ export async function scanTree(dataRoot: string, options: { signal?: AbortSignal
       dirents = await readdir(dir.abs, { withFileTypes: true });
     } catch (error) {
       if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(errnoOf(error) ?? '')) continue;
-      throw error;
+      if (dir.index === -1 || ++unreadable > MAX_UNREADABLE_DIRS) throw error;
+      continue;
     }
     for (const dirent of dirents) {
       if (!dirent.isDirectory() && !dirent.isFile()) continue;
@@ -72,7 +82,7 @@ export async function scanTree(dataRoot: string, options: { signal?: AbortSignal
       if (dirent.isDirectory()) queue.push({ abs: path.join(dir.abs, dirent.name), index });
     }
   }
-  return { builtAt: (options.now ?? (() => new Date()))().toISOString(), names, parents, kinds };
+  return { builtAt, names, parents, kinds };
 }
 
 export function serializeIndex(data: IndexData): string {
@@ -108,6 +118,10 @@ export class NameIndex {
   readonly #offsets: Int32Array;
   /** «<carpeta padre>\0<nombre>» → índice, solo carpetas (para situar la carpeta de la búsqueda). */
   readonly #dirs = new Map<string, number>();
+  /** Carpetas trasladadas después del recorrido: su nombre actual (el de #haystack es el antiguo). */
+  readonly #renamed = new Map<number, { readonly name: string; readonly folded: string }>();
+  /** Carpetas de destino que no existían al recorrer (índices a partir de `size`). */
+  readonly #extra: Array<{ readonly name: string; readonly parent: number }> = [];
 
   constructor(data: IndexData) {
     this.builtAt = data.builtAt;
@@ -142,6 +156,47 @@ export class NameIndex {
     return index;
   }
 
+  #parentOf(index: number): number {
+    return index < this.size ? (this.#parents[index] as number) : (this.#extra[index - this.size] as { parent: number }).parent;
+  }
+
+  #nameOf(index: number): string {
+    if (index >= this.size) return (this.#extra[index - this.size] as { name: string }).name;
+    return this.#renamed.get(index)?.name ?? (this.#names[index] as string);
+  }
+
+  /**
+   * Traslada una carpeta (con todo lo que contiene) a su ruta nueva cambiando solo su nombre y su
+   * padre. `unknown`: no está en el índice (se creó después, o es un archivo). `stale`: según el
+   * índice quedaría dentro de sí misma, así que ya no refleja el disco.
+   */
+  relocate(from: readonly string[], to: readonly string[]): 'moved' | 'unknown' | 'stale' {
+    const index = this.#locate(from);
+    const name = to.at(-1);
+    if (index === null || index === -1 || name === undefined) return 'unknown';
+    let parent = -1;
+    for (const segment of to.slice(0, -1)) {
+      const key = `${parent}\u0000${segment}`;
+      let next = this.#dirs.get(key);
+      if (next === index) return 'stale';
+      if (next === undefined) {
+        next = this.size + this.#extra.length;
+        this.#extra.push({ name: segment, parent });
+        this.#dirs.set(key, next);
+      }
+      parent = next;
+    }
+    this.#dirs.delete(`${this.#parentOf(index)}\u0000${this.#nameOf(index)}`);
+    this.#dirs.set(`${parent}\u0000${name}`, index);
+    if (index < this.size) {
+      this.#parents[index] = parent;
+      this.#renamed.set(index, { name, folded: foldForSearch(name) });
+    } else {
+      this.#extra[index - this.size] = { name, parent };
+    }
+    return 'moved';
+  }
+
   #entryAt(position: number): number {
     let lo = 0;
     let hi = this.size - 1;
@@ -155,7 +210,7 @@ export class NameIndex {
 
   #segmentsOf(index: number): string[] {
     const segments: string[] = [];
-    for (let i = index; i !== -1; i = this.#parents[i] as number) segments.push(this.#names[i] as string);
+    for (let i = index; i !== -1; i = this.#parentOf(i)) segments.push(this.#nameOf(i));
     return segments.reverse();
   }
 
@@ -174,13 +229,13 @@ export class NameIndex {
       const index = this.#entryAt(position);
       const start = this.#offsets[index] as number;
       const end = (this.#offsets[index + 1] as number) - 1;
-      const folded = this.#haystack.slice(start, end);
+      const folded = this.#renamed.get(index)?.folded ?? this.#haystack.slice(start, end);
       if (tokens.every((token) => folded.includes(token))) {
         // ¿Está dentro de la carpeta de la búsqueda? Se sube por sus carpetas hasta ella (o hasta la
         // raíz de datos, -1). `depth` = niveles por debajo de la carpeta de la búsqueda.
         let depth = 0;
         let inside = false;
-        for (let i = this.#parents[index] as number; ; i = this.#parents[i] as number) {
+        for (let i = this.#parentOf(index); ; i = this.#parentOf(i)) {
           if (i === root) {
             inside = true;
             break;
@@ -227,36 +282,54 @@ export interface SearchIndexOptions {
   /** Espera tras arrancar antes del primer recorrido (que el equipo termine de arrancar). */
   readonly startDelayMs?: number;
   /**
-   * Diario de cambios hechos fuera de la web (la carpeta de red, smb_recent): rutas anotadas
-   * después de `since` (ISO) y la marca de la última. Se consulta cada pocos segundos.
+   * Diario de cambios hechos fuera de la web (la carpeta de red): lo anotado después de `since`
+   * (ISO), en orden. Se consulta cada pocos segundos.
    */
-  readonly changes?: ((since: string) => { paths: string[]; last: string | null }) | undefined;
+  readonly changes?: ((since: string) => OutsideChanges) | undefined;
   readonly changesEveryMs?: number;
+  /**
+   * ¿Cambió algo desde la web después de `since` (ISO)? Lo cambiado solo se recuerda en memoria:
+   * al cargar el índice guardado (tras un reinicio) hay que saber si le falta algo.
+   */
+  readonly webChangedSince?: ((since: string) => boolean) | undefined;
   readonly now?: () => number;
   readonly log?: { info(obj: object, msg: string): void; warn(obj: object, msg: string): void };
 }
 
 export type IndexState = 'ready' | 'building' | 'none';
 
+export interface OutsideChanges {
+  /** `from`: el elemento se renombró o se movió desde ahí. */
+  readonly changes: ReadonlyArray<{ readonly path: string; readonly from?: string; readonly at: string }>;
+  /** false: hubo más cambios de los que se guardan; solo un recorrido los recupera. */
+  readonly complete: boolean;
+}
+
 const HOUR = 60 * 60 * 1000;
 /** Rutas añadidas que se recuerdan hasta el siguiente recorrido; si se llena, se renueva antes. */
 const MAX_ADDED = 50_000;
-const MAX_RENAMES = 2_000;
+const MAX_RENAMES = 10_000;
+/** Entre recorridos pasan al menos tantas veces lo que duró el último (6 min → 6 h). */
+const GAP_FACTOR = 60;
 
 export class SearchIndex {
-  readonly #o: Required<Omit<SearchIndexOptions, 'log' | 'changes'>> & Pick<SearchIndexOptions, 'log' | 'changes'>;
+  readonly #o: Required<Omit<SearchIndexOptions, 'log' | 'changes' | 'webChangedSince'>> & Pick<SearchIndexOptions, 'log' | 'changes' | 'webChangedSince'>;
   #index: NameIndex | null = null;
   #scanning: AbortController | null = null;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #periodic: ReturnType<typeof setInterval> | null = null;
-  #lastScanEnd = 0;
+  /** Fin y duración del último recorrido (null = ninguno desde que arrancó el servicio). */
+  #lastScan: { readonly end: number; readonly ms: number } | null = null;
+  #failures = 0;
   #dirty = false;
   #loadedGeneration: number | null = null;
   #loading: Promise<void> | null = null;
   /** Rutas creadas o cambiadas después del último recorrido (aún no indexadas). */
   #added = new Set<string>();
-  /** Carpetas renombradas o movidas desde la web después del último recorrido, en orden. */
-  #renames: Array<{ from: string; to: string; at: number }> = [];
+  /** Carpetas con algo dentro en `#added`: renombrar cualquier otra cosa no obliga a revisarlo. */
+  #addedParents = new Set<string>();
+  /** Renombrado durante el recorrido en curso: pudo verse antes o después; se repite al terminar. */
+  #renamesDuringScan: Array<{ from: string; to: string }> = [];
   #changesTimer: ReturnType<typeof setInterval> | null = null;
   /** Marca de lo último leído del diario de la carpeta de red. */
   #changesSince: string | null = null;
@@ -292,58 +365,58 @@ export class SearchIndex {
     return this.#added;
   }
 
-  /**
-   * Busca en el índice teniendo en cuenta lo renombrado o movido desde la web después del último
-   * recorrido: la carpeta de la búsqueda se traduce a su ruta antigua y los resultados a la nueva.
-   */
+  /** Coincidencias dentro de la carpeta (ver NameIndex.find); null sin índice o si no está en él. */
   find(segments: readonly string[], tokens: readonly string[]): string[][] | null {
-    const index = this.#index;
-    if (index === null) return null;
-    if (this.#renames.length === 0) return index.find(segments, tokens);
-    const asPath = formatClientPath(segments);
-    const prefix = asPath === '/' ? '/' : `${asPath}/`;
-    const back = (p: string): string => [...this.#renames].reverse().reduce((acc, rename) => rebase(acc, rename.to, rename.from), p);
-    const forward = (p: string): string => this.#renames.reduce((acc, rename) => rebase(acc, rename.from, rename.to), p);
-    // Dónde estaba en el índice lo que ahora hay en la carpeta: la propia carpeta (con su nombre
-    // antiguo) y el origen de todo lo que se trasladó a ella o dentro de ella.
-    const sources = new Set<string>([back(asPath)]);
-    for (const rename of this.#renames) {
-      if (rename.to === asPath || rename.to.startsWith(prefix)) sources.add(back(rename.to));
-    }
-    let any = false;
-    const seen = new Set<string>();
-    const results: string[][] = [];
-    for (const source of sources) {
-      const found = index.find(parseClientPath(source), tokens);
-      if (found === null) continue;
-      any = true;
-      for (const hit of found) {
-        const p = forward(formatClientPath(hit));
-        // Lo que se movió fuera de la carpeta de la búsqueda ya no está en ella.
-        if (!p.startsWith(prefix) || seen.has(p)) continue;
-        seen.add(p);
-        results.push(parseClientPath(p));
-      }
-    }
-    if (!any) return index.find(segments, tokens); // la carpeta se creó después del índice
-    results.sort((a, b) => a.length - b.length);
-    return results;
+    return this.#index?.find(segments, tokens) ?? null;
   }
 
-  /** Renombrar o mover desde la web: el índice lo traslada al instante (sin recorrer nada). */
+  /**
+   * Renombrado o movido (desde la web o por la carpeta de red): el índice lo traslada al instante,
+   * sin recorrer nada. De un archivo basta con recordar su ruta nueva: la antigua ya no existe y
+   * cada resultado se comprueba en el disco.
+   */
   relocated(from: string, to: string): void {
+    let source: string;
+    let target: string;
     try {
-      const rename = { from: formatClientPath(parseClientPath(from)), to: formatClientPath(parseClientPath(to)), at: this.#o.now() };
-      if (rename.from === rename.to || rename.from === '/') return;
-      this.#renames.push(rename);
-      this.#added.add(rename.to);
-      if (this.#renames.length > MAX_RENAMES) {
-        this.#renames.shift();
-        this.#markDirty(); // ya no se puede seguir el rastro de todo: mejor recorrer
-      }
+      source = formatClientPath(parseClientPath(from));
+      target = formatClientPath(parseClientPath(to));
     } catch {
-      // ruta no válida: nada que trasladar
+      return; // ruta no válida: nada que trasladar
     }
+    if (source === target || source === '/' || target === '/') return;
+    if (this.#scanning !== null) {
+      this.#renamesDuringScan.push({ from: source, to: target });
+      if (this.#renamesDuringScan.length > MAX_RENAMES) {
+        this.#renamesDuringScan.shift();
+        this.#dirty = true; // no se puede seguir el rastro de todo: se recorrerá otra vez
+      }
+    }
+    if (this.#index?.relocate(parseClientPath(source), parseClientPath(target)) === 'stale') this.#markDirty();
+    // Lo creado después del índice dentro de esa carpeta también cambia de ruta.
+    if (this.#addedParents.has(source)) {
+      const moved = [...this.#added].filter((p) => p.startsWith(`${source}/`));
+      for (const p of moved) {
+        this.#added.delete(p);
+        this.#remember(rebase(p, source, target));
+      }
+      this.#addedParents.delete(source);
+    }
+    this.#added.delete(source);
+    this.#remember(target);
+  }
+
+  /** Apunta una ruta ya normalizada. false si no cabe. */
+  #remember(clientPath: string): boolean {
+    if (this.#added.has(clientPath)) return true;
+    if (this.#added.size >= MAX_ADDED) return false;
+    this.#added.add(clientPath);
+    for (let end = clientPath.lastIndexOf('/'); end > 0; end = clientPath.lastIndexOf('/', end - 1)) {
+      const parent = clientPath.slice(0, end);
+      if (this.#addedParents.has(parent)) break;
+      this.#addedParents.add(parent);
+    }
+    return true;
   }
 
   /** Comprobación periódica: carga el guardado al estar el disco y renueva si toca. */
@@ -357,18 +430,19 @@ export class SearchIndex {
     }
   }
 
-  /** Lee el diario de la carpeta de red: lo nuevo entra al índice al momento. */
+  /** Lee el diario de la carpeta de red: lo nuevo y lo renombrado entra al índice al momento. */
   pollChanges(): void {
-    if (this.#o.changes === undefined) return;
-    // La primera vez, desde que se hizo el índice (lo anterior ya está en él).
-    const since = this.#changesSince ?? this.#index?.builtAt ?? new Date(this.#o.now()).toISOString();
+    // Sin índice no hay a qué añadirlo: al cargarlo o hacerlo se lee el diario desde su hora.
+    if (this.#o.changes === undefined || this.#index === null) return;
+    const since = this.#changesSince ?? this.#index.builtAt;
     try {
-      const { paths, last } = this.#o.changes(since);
-      this.#changesSince = last ?? since;
-      if (paths.length === 0) return;
-      // Por la carpeta de red también se renombra y se mueve, y eso no se puede seguir desde
-      // aquí: se renueva el índice (como mucho una vez por hora).
-      this.touched(paths, { rescan: true });
+      const { changes, complete } = this.#o.changes(since);
+      this.#changesSince = changes.at(-1)?.at ?? since;
+      for (const change of changes) {
+        if (change.from !== undefined && change.from !== '') this.relocated(change.from, change.path);
+        else this.touched([change.path]);
+      }
+      if (!complete) this.#markDirty();
     } catch (error) {
       this.#o.log?.warn({ err: error }, 'no se pudo leer el diario de la carpeta de red');
     }
@@ -388,12 +462,11 @@ export class SearchIndex {
   touched(clientPaths: readonly string[], options: { rescan?: boolean } = {}): void {
     let full = false;
     for (const p of clientPaths) {
-      if (this.#added.size >= MAX_ADDED) {
-        full = true;
-        break;
-      }
       try {
-        this.#added.add(formatClientPath(parseClientPath(p)));
+        if (!this.#remember(formatClientPath(parseClientPath(p)))) {
+          full = true;
+          break;
+        }
       } catch {
         // ruta no válida: nada que recordar
       }
@@ -404,8 +477,19 @@ export class SearchIndex {
   #markDirty(): void {
     this.#dirty = true;
     if (this.#scanning !== null) return; // se renovará al terminar el recorrido en curso
-    const wait = Math.max(this.#o.settleMs, this.#lastScanEnd + this.#o.minGapMs - this.#o.now());
-    this.#schedule(wait);
+    this.#schedule(Math.max(this.#o.settleMs, this.#waitMs()));
+  }
+
+  /**
+   * Lo que falta para poder recorrer otra vez. La separación crece con lo que tardó el último (en
+   * un disco grande un recorrido son minutos de actividad) y, si falla, se dobla cada vez.
+   */
+  #waitMs(): number {
+    if (this.#lastScan === null || this.#o.minGapMs === 0) return 0;
+    const base = Math.max(this.#o.minGapMs, this.#lastScan.ms * GAP_FACTOR);
+    const gap = Math.min(this.#o.maxAgeMs, base * 2 ** Math.min(this.#failures, 10));
+    // Acotado a la separación: si el reloj retrocede (sin RTC), no se espera de más.
+    return Math.min(gap, Math.max(0, this.#lastScan.end + gap - this.#o.now()));
   }
 
   #schedule(ms: number): void {
@@ -437,8 +521,13 @@ export class SearchIndex {
     const state = this.#o.gate.current.state;
     if (state !== 'READY' && state !== 'READ_ONLY') return;
     await this.ensureLoaded();
+    if (this.#scanning !== null) return;
     const age = this.#index === null ? Infinity : this.#o.now() - Date.parse(this.#index.builtAt);
-    if (this.#scanning === null && (age > this.#o.maxAgeMs || this.#dirty)) await this.rebuild();
+    // Un índice «del futuro» (se hizo con el reloj adelantado) no caducaría nunca: también se renueva.
+    if (age <= this.#o.maxAgeMs && age >= -HOUR && !this.#dirty) return;
+    const wait = this.#waitMs();
+    if (wait > 0) this.#schedule(wait);
+    else await this.rebuild();
   }
 
   async #load(): Promise<void> {
@@ -451,7 +540,9 @@ export class SearchIndex {
       if (data === null) return;
       if (this.#index !== null && data.builtAt <= this.#index.builtAt) return; // el de memoria es igual o más nuevo
       this.#index = new NameIndex(data);
-      this.#o.log?.info({ entries: this.#index.size, builtAt: this.#index.builtAt }, 'índice de búsqueda cargado');
+      this.#changesSince = null; // el diario de la carpeta de red se lee desde la hora de este índice
+      if (this.#o.webChangedSince?.(data.builtAt) === true) this.#dirty = true;
+      this.#o.log?.info({ entries: this.#index.size, builtAt: this.#index.builtAt, stale: this.#dirty }, 'índice de búsqueda cargado');
     } catch (error) {
       if (errnoOf(error) === 'ENOENT') this.#loadedGeneration = this.#o.gate.current.generation; // aún no hay índice guardado
       else this.#o.log?.warn({ err: error }, 'no se pudo cargar el índice de búsqueda');
@@ -464,6 +555,7 @@ export class SearchIndex {
     const controller = new AbortController();
     this.#scanning = controller;
     this.#dirty = false;
+    this.#renamesDuringScan = [];
     const addedBefore = new Set(this.#added);
     const started = this.#o.now();
     try {
@@ -473,17 +565,24 @@ export class SearchIndex {
       await this.#o.gate.revalidate(lease);
       this.#index = new NameIndex(data);
       this.#loadedGeneration = lease.generation;
-      for (const p of addedBefore) this.#added.delete(p);
-      // Lo renombrado antes de empezar el recorrido ya está en él con su nombre nuevo.
-      this.#renames = this.#renames.filter((rename) => rename.at > started);
+      const added = [...this.#added].filter((p) => !addedBefore.has(p));
+      this.#added.clear();
+      this.#addedParents.clear();
+      for (const p of added) this.#remember(p);
+      // Lo renombrado durante el recorrido: si se vio antes del cambio, se traslada; si no, no está.
+      for (const rename of this.#renamesDuringScan) this.#index.relocate(parseClientPath(rename.from), parseClientPath(rename.to));
+      this.#failures = 0;
       this.#o.log?.info({ entries: data.names.length, ms: this.#o.now() - started }, 'índice de búsqueda renovado');
       await this.#persist(data);
     } catch (error) {
-      if (!controller.signal.aborted) this.#o.log?.warn({ err: error }, 'no se pudo renovar el índice de búsqueda');
+      this.#failures += 1;
+      if (!controller.signal.aborted) this.#o.log?.warn({ err: error, failures: this.#failures }, 'no se pudo renovar el índice de búsqueda');
     } finally {
       this.#scanning = null;
-      this.#lastScanEnd = this.#o.now();
-      if (this.#dirty) this.#schedule(Math.max(this.#o.settleMs, this.#o.minGapMs));
+      this.#renamesDuringScan = [];
+      const end = this.#o.now();
+      this.#lastScan = { end, ms: Math.max(0, end - started) };
+      if (this.#dirty) this.#schedule(Math.max(this.#o.settleMs, this.#waitMs()));
     }
   }
 
@@ -543,12 +642,22 @@ export function scanInChildProcess(dataRoot: string, signal: AbortSignal): Promi
       child.on('close', (code) => {
         signal.removeEventListener('abort', abort);
         if (signal.aborted) return reject(new Error('recorrido cancelado'));
-        if (code !== 0) return reject(new Error(`el recorrido terminó con el código ${code}: ${stderr.trim()}`));
+        if (code !== 0) {
+          const message = stderr.trim();
+          return reject(message.startsWith('ionice:') ? new IoniceError(message) : new Error(`el recorrido terminó con el código ${code}: ${message}`));
+        }
         const data = parseIndex(Buffer.concat(chunks).toString('utf8'));
         if (data === null) return reject(new Error('el recorrido no devolvió un índice válido'));
         resolve(data);
       });
     });
-  // Sin ionice (no instalado o no permitido), se lanza igual, solo con nice.
-  return run(true).catch((error: unknown) => (signal.aborted ? Promise.reject(error) : run(false)));
+  // Sin ionice (no instalado o no permitido), se lanza igual, solo con nice. Un fallo del propio
+  // recorrido no se repite: serían otros tantos minutos de disco para acabar igual.
+  return run(true).catch((error: unknown) => {
+    const missing = error instanceof IoniceError || ['ENOENT', 'EACCES', 'EPERM'].includes(errnoOf(error) ?? '');
+    return missing && !signal.aborted ? run(false) : Promise.reject(error);
+  });
 }
+
+/** `ionice` existe pero no pudo cambiar la prioridad. */
+class IoniceError extends Error {}

@@ -115,6 +115,24 @@ describe('SmbRecentStore', () => {
     assert.deepEqual(store.list(10).map((row) => row.path), ['/C/nuevo']);
   });
 
+  it('since(): escrituras y renombrados en el orden en que pasaron, y avisa si se perdió algo', () => {
+    const at = (s: number): string => new Date(Date.parse('2026-11-19T10:00:00.000Z') + s * 1000).toISOString();
+    store.record(
+      [
+        { event: { kind: 'write', path: '/C/A/x' }, at: at(1) },
+        { event: { kind: 'rename', from: '/C/A', path: '/C/B' }, at: at(2) },
+        { event: { kind: 'write', path: '/C/A/y' }, at: at(3) },
+      ],
+      null,
+    );
+    const { changes, complete } = store.since(at(0));
+    assert.deepEqual(changes.map((change) => (change.from === undefined ? change.path : `${change.from} → ${change.path}`)), ['/C/A/x', '/C/A → /C/B', '/C/B', '/C/A/y']);
+    assert.equal(complete, true);
+    assert.deepEqual(store.since(at(3)), { changes: [], complete: true });
+    store.record(Array.from({ length: SMB_RECENT_KEEP + 1 }, (_, i) => ({ event: { kind: 'write' as const, path: `/C/n${i}` }, at: at(10 + i) })), null);
+    assert.equal(store.since(at(0)).complete, false);
+  });
+
   it(`se queda solo con las ${SMB_RECENT_KEEP} más recientes`, () => {
     const base = Date.parse('2026-11-19T10:00:00.000Z');
     const events = Array.from({ length: SMB_RECENT_KEEP + 50 }, (_, i) => ({

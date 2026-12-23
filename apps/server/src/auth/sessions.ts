@@ -139,6 +139,29 @@ export interface AuditEntry {
   readonly detail?: string | undefined;
 }
 
+const AUDIT_KEEP_ROWS = 50_000;
+
+/**
+ * Recorta el registro de actividad a sus últimas 50.000 líneas: la base vive en la tarjeta del
+ * sistema y sin tope crecería para siempre. Por número y no por fecha: la Pi no tiene reloj propio y
+ * una hora equivocada al arrancar no debe borrar nada. Devuelve las líneas borradas.
+ */
+export function pruneAudit(db: Db, keepRows = AUDIT_KEEP_ROWS): number {
+  return Number(db.prepare('DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - ?').run(keepRows).changes);
+}
+
+/** ¿Se creó, cambió o movió algo desde la web después de `since` (ISO)? */
+export function contentChangedSince(db: Db, since: string): boolean {
+  return (
+    db
+      .prepare(
+        `SELECT 1 FROM audit_log WHERE at > ? AND result = 'ok'
+           AND action IN ('fs.create', 'fs.mkdir', 'fs.upload', 'fs.rename', 'fs.move', 'fs.copy', 'trash.restore') LIMIT 1`,
+      )
+      .get(since) !== undefined
+  );
+}
+
 /** Nunca registra contenidos, contraseñas ni tokens. */
 export function audit(db: Db, entry: AuditEntry, now: Date): void {
   db.prepare('INSERT INTO audit_log (at, user_id, action, path, result, ip, detail) VALUES (?, ?, ?, ?, ?, ?, ?)').run(

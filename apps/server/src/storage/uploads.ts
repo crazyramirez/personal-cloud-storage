@@ -16,17 +16,28 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, open, readdir, rename, truncate, unlink } from 'node:fs/promises';
+import { lstat, open, readdir, rename, stat, truncate, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { UploadCompleteResponse, UploadInitRequest, UploadInitResponse } from '@pcloud/contracts';
 import type { Db } from '../db/database.ts';
 import { AppError, errnoOf } from '../errors.ts';
-import { syncDirectory } from '../fs/durability.ts';
+import { syncDirectory, writeAll } from '../fs/durability.ts';
 import { checkNewName, foldKey, uniqueName } from './names.ts';
 import { formatClientPath, isReservedTopName, parseClientPath, resolveInside } from './paths.ts';
 import { SerialQueue } from './serial.ts';
 import { assertSpaceFor } from './space.ts';
-import type { VolumeLease } from './storage-guardian.ts';
+import { StorageUnavailableError, type VolumeLease } from './storage-guardian.ts';
+
+/** Errores del disco entero (no de un archivo): lo que esté a medias se resuelve cuando vuelva. */
+export const VOLUME_ERRNOS: ReadonlySet<string> = new Set(['EIO', 'ENODEV', 'ENXIO', 'EROFS', 'ESTALE', 'ENOTCONN']);
+const PART_FILE = /^([0-9a-f-]{36})\.part$/;
+/** Archivo del test de velocidad (speedtest.ts) que dejó un corte a mitad. */
+const SPEEDTEST_FILE = /^speedtest-[0-9a-f-]{36}\.tmp$/;
+const SPEEDTEST_MS = 24 * 60 * 60 * 1000;
+/** Temporales sin subida viva: se conservan de sobra antes de retirarlos (nunca al momento). */
+const ORPHAN_PART_MS = 30 * 24 * 60 * 60 * 1000;
+/** Las subidas terminadas solo hacen falta para repetir la respuesta de `complete`. */
+const FINISHED_ROW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Lo que las subidas necesitan del StorageGuardian (permite tests sin hardware). */
 export interface VolumeGate {
@@ -48,6 +59,8 @@ export interface UploadManagerOptions {
   readonly minFreePercent: number;
   readonly minFreeBytes: number;
   readonly clock?: () => Date;
+  /** ¿Es de fiar la hora? (La Pi no tiene reloj propio.) Sin saberlo, no se retira nada por antigüedad. */
+  readonly clockTrusted?: () => Promise<boolean>;
   /** Cola compartida con las operaciones del explorador (elegir nombre libre + rename atómicos). */
   readonly serial?: SerialQueue;
 }
@@ -178,7 +191,16 @@ export class UploadManager {
       live = { offset: row.confirmedOffset, generation: lease.generation, sinceSync: 0, busy: true };
       this.#live.set(id, live);
       try {
-        await truncate(staging, row.confirmedOffset);
+        // Si el temporal quedó más corto de lo confirmado (la reparación del disco tras un corte lo
+        // recortó), se retrocede hasta donde llega. Truncar hacia delante lo rellenaría con ceros y
+        // el archivo final saldría dañado con el tamaño correcto.
+        const { size } = await stat(staging);
+        if (size < row.confirmedOffset) {
+          live.offset = size;
+          this.#update(id, { confirmed_offset: size });
+        } else {
+          await truncate(staging, row.confirmedOffset);
+        }
       } catch (error) {
         this.#live.delete(id);
         if (errnoOf(error) === 'ENOENT') {
@@ -208,7 +230,7 @@ export class UploadManager {
         if (written + chunk.length > limit) {
           throw new AppError('PAYLOAD_TOO_LARGE', 'El bloque supera el tamaño permitido o el tamaño declarado del archivo');
         }
-        await handle.write(chunk, 0, chunk.length, live.offset + written);
+        await writeAll(handle, chunk, chunk.length, live.offset + written);
         written += chunk.length;
       }
       // Solo aquí se cuenta el bloque: si la conexión se cortó a medias, el cliente lo reenvía entero.
@@ -255,9 +277,12 @@ export class UploadManager {
       await handle.sync();
       const stats = await handle.stat();
       if (stats.size !== row.size) {
+        const confirmed = Math.min(stats.size, row.confirmedOffset);
+        this.#live.delete(id);
+        this.#update(id, { confirmed_offset: confirmed });
         throw new AppError('OFFSET_MISMATCH', 'El fichero recibido no tiene el tamaño declarado', {
           retryable: true,
-          details: { offset: Math.min(stats.size, row.confirmedOffset) },
+          details: { offset: confirmed },
         });
       }
     } finally {
@@ -322,6 +347,7 @@ export class UploadManager {
   /**
    * Reconciliación tras un reinicio (spec §7.2.9): resuelve las subidas que quedaron en COMMITTING.
    * Nunca borra: si el destino existe, COMPLETED; si no y el temporal está completo, rehace el rename.
+   * Si el disco vuelve a fallar a mitad, la subida sigue en COMMITTING para la próxima vez.
    */
   recover(): Promise<void> {
     // En la cola de mutaciones: ni un commit en curso ni un movimiento pueden cruzarse con ella.
@@ -342,6 +368,8 @@ export class UploadManager {
         const staging = this.#staging(lease, row.id);
         const finalSize = await sizeOrNull(finalAbs);
         const stagingSize = await sizeOrNull(staging);
+        // «No está» solo vale si el disco sigue siendo el mismo: desmontado, no está nada.
+        await this.#o.gate.revalidate(lease);
         if (finalSize === row.size && stagingSize === null) {
           this.#update(row.id, { state: 'completed' }); // el rename llegó al disco
         } else if (finalSize === null && stagingSize === row.size) {
@@ -355,10 +383,57 @@ export class UploadManager {
         } else {
           this.#update(row.id, { state: 'failed' }); // ambiguo: no se toca ningún fichero
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof StorageUnavailableError || VOLUME_ERRNOS.has(errnoOf(error) ?? '')) throw error;
         this.#update(row.id, { state: 'failed' });
       }
     }
+  }
+
+  /**
+   * Retira lo que ya no sirve de subidas terminadas: sus filas y los temporales sin subida viva (de
+   * una subida fallida, o de un corte entre crear el temporal y anotarlo). Con mucho margen.
+   *
+   * Un temporal COMPLETO de una subida fallida no se retira nunca, ni su fila (dice cómo se llama):
+   * llegó entero y puede ser el único ejemplar (STORAGE_CONTRACT §6.6).
+   */
+  cleanupFinished(): Promise<number> {
+    return this.#serial.run(async () => {
+      if (this.#o.clockTrusted !== undefined && !(await this.#o.clockTrusted())) return 0;
+      const now = this.#clock().getTime();
+      const lease = await this.#o.gate.assertWritableVolume();
+      const staging = path.join(lease.internalDir, 'staging');
+      const old = new Date(now - FINISHED_ROW_MS).toISOString();
+      this.#o.db.prepare("DELETE FROM uploads WHERE state IN ('completed', 'cancelled') AND updated_at <= ?").run(old);
+      const complete = new Set<string>();
+      const parts = new Set(await readdir(staging));
+      const forgotten: string[] = [];
+      for (const row of this.#o.db.prepare("SELECT id, size, updated_at FROM uploads WHERE state = 'failed'").all()) {
+        const id = String(row['id']);
+        // Si no se puede medir, no se sabe: se conserva.
+        const size = parts.has(`${id}.part`) ? await sizeOrNull(path.join(staging, `${id}.part`)).catch(() => Number(row['size'])) : null;
+        if (size !== null && size >= Number(row['size'])) complete.add(id);
+        else if (String(row['updated_at']) <= old) forgotten.push(id);
+      }
+      // «No está el temporal» solo vale si el disco sigue siendo el mismo.
+      await this.#o.gate.revalidate(lease);
+      const forget = this.#o.db.prepare("DELETE FROM uploads WHERE id = ? AND state = 'failed'");
+      for (const id of forgotten) forget.run(id);
+      const pending = this.#o.db.prepare("SELECT 1 FROM uploads WHERE id = ? AND state IN ('receiving', 'committing')");
+      let removed = 0;
+      for (const name of parts) {
+        const id = PART_FILE.exec(name)?.[1];
+        const speedtest = SPEEDTEST_FILE.test(name);
+        if (!speedtest && (id === undefined || complete.has(id) || pending.get(id) !== undefined)) continue;
+        const file = path.join(staging, name);
+        const info = await lstat(file).catch(() => null);
+        if (info === null || !info.isFile() || now - info.mtimeMs < (speedtest ? SPEEDTEST_MS : ORPHAN_PART_MS)) continue;
+        await this.#o.gate.revalidate(lease);
+        await unlink(file);
+        removed += 1;
+      }
+      return removed;
+    });
   }
 
   /** Retira los temporales de subidas caducadas (spec §12.2). Solo con el volumen escribible. */

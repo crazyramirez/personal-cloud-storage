@@ -48,6 +48,15 @@ export interface RouteContext {
   startSession(request: FastifyRequest, reply: FastifyReply, userId: number): void;
 }
 
+/** Se aborta si el navegador abandona la petición antes de recibir la respuesta entera. */
+export function goneSignal(reply: FastifyReply): AbortSignal {
+  const gone = new AbortController();
+  reply.raw.once('close', () => {
+    if (!reply.raw.writableFinished) gone.abort();
+  });
+  return gone.signal;
+}
+
 /** Content-Disposition con nombre ASCII de respaldo y nombre UTF-8 (RFC 6266/5987). */
 export function contentDisposition(name: string, inline = false): string {
   const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');

@@ -19,7 +19,7 @@ import { audit } from '../auth/sessions.ts';
 import { AppError } from '../errors.ts';
 import { viewerKind } from '../media/media.ts';
 import type { Served } from '../media/service.ts';
-import { contentDisposition, type RouteContext } from './context.ts';
+import { contentDisposition, goneSignal, type RouteContext } from './context.ts';
 
 const API = '/api/v1';
 const THUMB_SIZES = [160, 320, 640];
@@ -89,7 +89,7 @@ export function registerMediaRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const wanted = query.size ?? 320;
     const size = THUMB_SIZES.find((candidate) => candidate >= wanted) ?? 640;
     const file = await media.resolve(query.path);
-    const served = await media.thumbnail(file, size);
+    const served = await media.thumbnail(file, size, goneSignal(reply));
     return sendServed(reply, served, `${file.name}.jpg`, 86_400);
   });
 
@@ -97,7 +97,7 @@ export function registerMediaRoutes(app: FastifyInstance, ctx: RouteContext): vo
     ctx.user(request);
     const file = await media.resolve((request.query as MediaPathQuery).path);
     if (viewerKind(file.name) !== 'image') throw new AppError('UNSUPPORTED_MEDIA', 'No es una imagen');
-    return sendServed(reply, await media.image(file), `${file.name}.jpg`, 3600);
+    return sendServed(reply, await media.image(file, goneSignal(reply)), `${file.name}.jpg`, 3600);
   });
 
   app.get(`${API}/preview/document`, { schema: { querystring: MediaPathQuery } }, async (request, reply) => {
@@ -105,7 +105,7 @@ export function registerMediaRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const query = request.query as MediaPathQuery;
     const file = await media.resolve(query.path);
     if (viewerKind(file.name) !== 'office') throw new AppError('UNSUPPORTED_MEDIA', 'No es un documento de oficina');
-    const served = await media.office(file);
+    const served = await media.office(file, goneSignal(reply));
     audit(db, { userId: session.userId, action: 'fs.preview', path: query.path, result: 'ok', ip: request.ip }, clock());
     return sendServed(reply, served, `${file.name}.pdf`, 3600);
   });

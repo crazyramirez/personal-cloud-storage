@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, open, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import {
   executePlan,
   listArchives,
+  makeRoom,
   planSync,
   purgeExpiredArchives,
   runStamp,
@@ -40,10 +41,26 @@ async function put(root: string, rel: string, content: string | Buffer, mtime?: 
   if (mtime !== undefined) await utimes(file, mtime, mtime);
 }
 
-const tree = (files: Record<string, [number, number]>, dirs: string[]): Tree => ({
+const tree = (files: Record<string, [number, number]>, dirs: string[], unreadable: string[] = []): Tree => ({
   files: new Map(Object.entries(files).map(([rel, [size, mtimeMs]]) => [rel, { size, mtimeMs }])),
   dirs: new Set(dirs),
+  unreadable: new Map(unreadable.map((rel) => [rel, 'EIO'])),
 });
+
+/** Hace que las lecturas de archivo que elija `fails` den un error de E/S (sector dañado). */
+async function breakReads(dir: string, fails: (call: number) => boolean): Promise<() => void> {
+  const probe = await open(path.join(dir, 'sonda.tmp'), 'w+');
+  const proto = Object.getPrototypeOf(probe) as { read: (...args: unknown[]) => Promise<unknown> };
+  await probe.close();
+  await rm(path.join(dir, 'sonda.tmp'));
+  const original = proto.read;
+  let calls = 0;
+  const mocked = mock.method(proto, 'read', function (this: unknown, ...args: unknown[]) {
+    if (fails(calls++)) return Promise.reject(Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' }));
+    return original.apply(this, args);
+  });
+  return () => mocked.mock.restore();
+}
 
 describe('planSync', () => {
   it('distingue nuevos, cambiados, iguales y sobrantes', () => {
@@ -56,6 +73,15 @@ describe('planSync', () => {
     // Solo la carpeta más alta de la rama sobrante; sus archivos cuentan como retirados.
     assert.deepEqual(plan.archiveDirs, ['g']);
     assert.deepEqual(plan.summary, { newFiles: 1, changedFiles: 1, removedFiles: 3, unchangedFiles: 1, bytesToCopy: 5 });
+  });
+
+  it('lo que no se pudo leer en la nube no se aparta de la copia: no aparecer no es estar borrado', () => {
+    const source = tree({ 'a.txt': [1, 1000] }, ['f', 'f/dañada'], ['f/dañada', 'suelto.txt']);
+    const target = tree({ 'a.txt': [1, 1000], 'suelto.txt': [2, 1000], 'f/dañada/x.txt': [3, 1000], 'f/dañada/sub/y.txt': [4, 1000], 'f/borrado.txt': [5, 1000] }, ['f', 'f/dañada', 'f/dañada/sub']);
+    const plan = planSync(source, target);
+    assert.deepEqual(plan.archiveDirs, []);
+    assert.deepEqual(plan.archiveFiles, ['f/borrado.txt'], 'lo que de verdad falta sí se aparta');
+    assert.equal(plan.summary.removedFiles, 1);
   });
 
   it('tolera 2 s de diferencia en la fecha (precisión de exFAT y otros)', () => {
@@ -159,6 +185,23 @@ describe('executePlan', () => {
     assert.deepEqual(Object.keys(await snapshot(mirror)), ['otro.txt']);
   });
 
+  it('un archivo ilegible de la nube no para la copia: se anota y se copian los demás', async () => {
+    await put(source, 'a-dañado.bin', 'sector malo');
+    await put(source, 'b.txt', 'b');
+    await put(source, 'c.txt', 'c');
+    const plan = planSync(await scanTree(source), await scanTree(mirror));
+    const restore = await breakReads(base, (call) => call === 0);
+    let result;
+    try {
+      result = await executePlan(plan, source, mirror, archive, hooks());
+    } finally {
+      restore();
+    }
+    assert.deepEqual(result.failed, [{ rel: 'a-dañado.bin', code: 'EIO' }]);
+    assert.equal(result.filesCopied, 2);
+    assert.deepEqual(Object.keys(await snapshot(mirror)).sort(), ['b.txt', 'c.txt'], 'sin temporales del que falló');
+  });
+
   it('cancelar a mitad no deja temporales ni archivos a medias', async () => {
     for (let i = 0; i < 5; i += 1) await put(source, `f${i}.bin`, Buffer.alloc(2 * 1024 * 1024, i));
     const plan = planSync(await scanTree(source), await scanTree(mirror));
@@ -206,6 +249,23 @@ describe('archivo de versiones', () => {
       assert.equal(await purgeExpiredArchives(base, 90, now), 2);
       assert.deepEqual((await listArchives(base)).map((item) => item.name), [runStamp(new Date(now.getTime() - 10 * 86_400_000))]);
       assert.ok((await readdir(base)).includes('no-es-una-fecha'), 'lo que no reconoce no lo toca');
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it('hace sitio con lo más antiguo; si ni borrándolo todo cabría, no borra nada', async () => {
+    const base = await mkdtemp(path.join(os.tmpdir(), 'pcloud-room-'));
+    try {
+      const names = ['2026-01-01_00-00-00', '2026-02-01_00-00-00', '2026-03-01_00-00-00'];
+      for (const name of names) await put(base, `${name}/sub/x.bin`, Buffer.alloc(1000));
+      const reserve = 64 * 1024 ** 2; // mínimo de reserveFor
+      // Espacio simulado: lo libre crece según se borran carpetas de fecha.
+      const space = async (): Promise<{ free: number; total: number }> => ({ free: reserve + (3 - (await listArchives(base)).length) * 1000, total: 1 });
+      assert.equal(await makeRoom(base, base, 5000, null, space), false);
+      assert.equal((await listArchives(base)).length, 3, 'el historial sigue entero');
+      assert.equal(await makeRoom(base, base, 1500, names[0] as string, space), true);
+      assert.deepEqual((await listArchives(base)).map((item) => item.name), [names[0]], 'nunca la de esta sincronización');
     } finally {
       await rm(base, { recursive: true, force: true });
     }

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { connect } from 'node:net';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
@@ -9,6 +10,7 @@ import { buildApp } from '../../src/http/app.ts';
 import { ShareGateway, type AgentReply, type GatewayAgent } from '../../src/share/gateway.ts';
 import { buildGuestApp } from '../../src/share/guest-app.ts';
 import { hashToken, ShareStore } from '../../src/share/store.ts';
+import { GuestTransfers } from '../../src/share/transfers.ts';
 import { createHarness, insertUser, type Harness } from '../support/harness.ts';
 
 const CSRF = { 'x-pcloud-request': '1' };
@@ -37,6 +39,7 @@ describe('enlaces para compartir (ADR-0018)', () => {
   let store: ShareStore;
   let agent: FakeAgent;
   let gateway: ShareGateway;
+  let transfers: GuestTransfers;
   let owner = '';
   let member = '';
 
@@ -59,9 +62,10 @@ describe('enlaces para compartir (ADR-0018)', () => {
     await writeFile(path.join(h.dataRoot, 'secreto.txt'), 'no se comparte');
     store = new ShareStore(h.db);
     agent = new FakeAgent();
-    gateway = new ShareGateway({ agent, activeCount: () => store.countActive(new Date()), log: silent });
-    app = await buildApp({ config: h.config, db: h.db, guardian: h.gate, uploads: h.uploads(), logger: false, shares: { store, gateway } });
-    guest = await buildGuestApp({ db: h.db, store, guardian: h.gate, logger: false, onShareChanged: () => void gateway.reconcile() });
+    transfers = new GuestTransfers();
+    gateway = new ShareGateway({ agent, activeCount: () => store.countActive(new Date()) + transfers.holding(Date.now()), log: silent });
+    app = await buildApp({ config: h.config, db: h.db, guardian: h.gate, uploads: h.uploads(), logger: false, shares: { store, gateway, transfers } });
+    guest = await buildGuestApp({ db: h.db, store, guardian: h.gate, logger: false, transfers, onShareChanged: () => void gateway.reconcile() });
     owner = `pcloud_session=${createSession(h.db, insertUser(h.db, 'ana', 'owner'), {}, new Date())}`;
     member = `pcloud_session=${createSession(h.db, insertUser(h.db, 'luis', 'user'), {}, new Date())}`;
   });
@@ -114,10 +118,12 @@ describe('enlaces para compartir (ADR-0018)', () => {
 
   it('las reanudaciones (Range) no cuentan como descarga nueva; HEAD no existe', async () => {
     const created = await share({ path: '/Películas/peli.mkv', expiresInDays: 1 });
+    assert.equal((await visit(`/s/${created.token}/f`, { range: 'bytes=0-4999' })).statusCode, 206);
+    assert.equal(store.get(created.share.id)?.downloads, 1);
     const part = await visit(`/s/${created.token}/f`, { range: 'bytes=5000-' });
     assert.equal(part.statusCode, 206);
     assert.equal(part.rawPayload.length, 5000);
-    assert.equal(store.get(created.share.id)?.downloads, 0);
+    assert.equal(store.get(created.share.id)?.downloads, 1, 'continúa la que ya se contó');
     const head = await guest.inject({ method: 'HEAD', url: `/s/${created.token}/f` });
     assert.equal(head.statusCode, 404);
   });
@@ -134,6 +140,80 @@ describe('enlaces para compartir (ADR-0018)', () => {
     assert.equal((await visit(`/s/${created.token}/f`)).statusCode, 404);
     const listed = (await api('GET', '/shares')).json() as ShareListResponse;
     assert.equal(listed.shares.find((s) => s.id === created.share.id)?.state, 'exhausted');
+  });
+
+  it('límite de descargas: Range no lo esquiva y la última descarga se puede reanudar', async () => {
+    // Pedir todo menos el primer byte es una descarga como cualquier otra.
+    const dodge = await share({ path: '/Películas/peli.mkv', expiresInDays: 7, maxDownloads: 1 });
+    assert.equal((await visit(`/s/${dodge.token}/f`, { range: 'bytes=1-', 'x-forwarded-for': '203.0.113.20' })).statusCode, 206);
+    assert.equal(store.get(dodge.share.id)?.downloads, 1);
+    assert.equal((await visit(`/s/${dodge.token}/f`, { range: 'bytes=1-', 'x-forwarded-for': '203.0.113.21' })).statusCode, 404, 'agotado para los demás');
+
+    // Se corta a la mitad: quien la empezó puede terminarla, aunque el enlace ya conste agotado.
+    const cut = await share({ path: '/Películas/peli.mkv', expiresInDays: 7, maxDownloads: 1 });
+    const from = { 'x-forwarded-for': '2001:db8:1:2::10' };
+    assert.equal((await visit(`/s/${cut.token}/f`, { range: 'bytes=0-3999', ...from })).statusCode, 206);
+    assert.ok(transfers.holding(Date.now()) > 0, 'la puerta sigue publicada mientras queda por descargar');
+    const rest = await visit(`/s/${cut.token}/f`, { range: 'bytes=4000-', 'x-forwarded-for': '2001:db8:1:2:ffff::99' });
+    assert.equal(rest.statusCode, 206, 'misma red IPv6 (/64), otra dirección temporal');
+    assert.equal(rest.rawPayload.length, 6000);
+    assert.equal((await visit(`/s/${cut.token}`, from)).statusCode, 404, 'la página ya no existe');
+    assert.equal((await visit(`/s/${cut.token}/f`, from)).statusCode, 404, 'ni se puede empezar otra');
+    // El presupuesto se acaba: reanudar no es descargar para siempre.
+    let served = 0;
+    for (let i = 0; i < 10; i += 1) served += (await visit(`/s/${cut.token}/f`, { range: 'bytes=1-', ...from })).statusCode === 206 ? 1 : 0;
+    assert.ok(served <= 1, `como mucho una vez más (${served})`);
+    assert.equal(store.get(cut.share.id)?.downloads, 1);
+
+    // Al quitarlos de la lista tampoco queda nada que mantenga la puerta publicada.
+    for (const id of [dodge.share.id, cut.share.id]) assert.equal((await api('DELETE', `/shares/${id}`)).statusCode, 204);
+    assert.equal(transfers.holding(Date.now()), 0);
+  });
+
+  it('retirar un enlace corta en el acto lo que se esté sirviendo con él', () => {
+    const live = new GuestTransfers();
+    const cut: string[] = [];
+    const done = live.enter({ shareId: 'a', abort: () => cut.push('a'), view: false });
+    live.enter({ shareId: 'b', abort: () => cut.push('b'), view: true });
+    live.start('a|ip|/x', 'a', '"e"', 100, 100, 0);
+    assert.equal(live.inFlight, 1);
+    assert.equal(live.viewing, 1);
+    live.drop('a');
+    assert.deepEqual(cut, ['a']);
+    assert.equal(live.known('a|ip|/x', 1), false);
+    done();
+    done();
+    assert.equal(live.inFlight, 0);
+    assert.equal(live.holding(1), 0);
+  });
+
+  it('si el invitado se va mientras se prepara la descarga, no queda un hueco ocupado (dejaría la puerta publicada)', async () => {
+    const created = await share({ path: '/Películas', expiresInDays: 1 });
+    const address = await guest.listen({ port: 0, host: '127.0.0.1' });
+    const original = h.gate.assertReadableVolume.bind(h.gate);
+    let arrived = (): void => undefined;
+    const waiting = new Promise<void>((resolve) => (arrived = resolve));
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    h.gate.assertReadableVolume = async () => {
+      arrived();
+      await held;
+      return original();
+    };
+    try {
+      const socket = connect(Number(new URL(address).port), '127.0.0.1');
+      socket.on('error', () => undefined);
+      socket.write(`GET /s/${created.token}/zip HTTP/1.1\r\nHost: x\r\n\r\n`);
+      await waiting;
+      socket.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.equal(transfers.inFlight, 0);
+      assert.equal(transfers.holding(Date.now()), 0);
+    } finally {
+      h.gate.assertReadableVolume = original;
+    }
   });
 
   it('carpeta: lista, subcarpetas, nombres escapados, ZIP y nada fuera de lo compartido', async () => {
